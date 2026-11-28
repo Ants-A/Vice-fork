@@ -55,6 +55,7 @@ pub struct AppState {
     pub active_public_port: u16,
     pub probes: Semaphore,
     pub thumbnail_slots: Semaphore,
+    trim_frame_slots: Semaphore,
     pub identities: RwLock<HashMap<PathBuf, media::FileIdentity>>,
     pub tag_cache: Mutex<HashMap<PathBuf, (u64, u128, Value)>>,
     pub metadata_dirty: std::sync::atomic::AtomicBool,
@@ -63,6 +64,7 @@ pub struct AppState {
     pub hydration_requested: std::sync::atomic::AtomicBool,
     pub last_video_request: std::sync::Mutex<Option<Instant>>,
     pub active_video_streams: std::sync::atomic::AtomicUsize,
+    player_request_generation: std::sync::atomic::AtomicU64,
     pub metadata: Mutex<HashMap<PathBuf, (u64, u128, Value)>>,
     pub media_jobs: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
     pub edits: Mutex<()>,
@@ -101,6 +103,12 @@ pub fn write_json(path: &FsPath, value: &Value) -> Result<()> {
     std::fs::rename(tmp, path)?;
     Ok(())
 }
+fn preserve_clip_date(source: &FsPath, target: &FsPath) -> Result<()> {
+    let modified = std::fs::metadata(source)?.modified()?;
+    std::fs::OpenOptions::new().write(true).open(target)?
+        .set_times(std::fs::FileTimes::new().set_modified(modified))?;
+    Ok(())
+}
 fn revision(path: &FsPath) -> (u64, u128) {
     std::fs::metadata(path)
         .map(|m| {
@@ -130,6 +138,10 @@ fn identity_cache_key(path: &FsPath, identity: media::FileIdentity) -> String {
 }
 pub(crate) fn cache_key(path: &FsPath) -> String {
     identity_cache_key(path, media::FileIdentity::read(path).unwrap_or_default())
+}
+async fn filesystem_cache_key(path: &FsPath) -> Result<String> {
+    let path = path.to_path_buf();
+    Ok(tokio::task::spawn_blocking(move || cache_key(&path)).await?)
 }
 
 struct MediaTemp(PathBuf);
@@ -168,10 +180,29 @@ fn scan_indexed(
     BTreeMap<String, PathBuf>,
     HashMap<PathBuf, media::FileIdentity>,
 ) {
+    scan_indexed_until(dir, extensions, false, || false).unwrap_or_default()
+}
+fn scan_indexed_until(
+    dir: &FsPath,
+    extensions: &[&str],
+    preserve_on_error: bool,
+    stop: impl Fn() -> bool,
+) -> Option<(BTreeMap<String, PathBuf>, HashMap<PathBuf, media::FileIdentity>)> {
     let mut identities = HashMap::new();
     let mut result = BTreeMap::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => Some(entries),
+        Err(_) if preserve_on_error => return None,
+        Err(_) => None,
+    };
+    if let Some(entries) = entries {
+        for entry in entries {
+            if stop() { return None; }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) if preserve_on_error => return None,
+                Err(_) => continue,
+            };
             let p = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with('.')
@@ -192,7 +223,12 @@ fn scan_indexed(
                 continue;
             }
             // Never expose symlinks to files outside the library.
-            if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(_) if preserve_on_error => return None,
+                Err(_) => continue,
+            };
+            if !file_type.is_file() {
                 continue;
             }
             let ext = p
@@ -201,11 +237,13 @@ fn scan_indexed(
                 .to_string_lossy()
                 .to_lowercase();
             if extensions.contains(&ext.as_str()) {
-                let Ok(identity) = entry
+                let identity = match entry
                     .metadata()
                     .and_then(|m| media::FileIdentity::from_metadata(&m))
-                else {
-                    continue;
+                {
+                    Ok(identity) => identity,
+                    Err(_) if preserve_on_error => return None,
+                    Err(_) => continue,
                 };
                 identities.insert(p.clone(), identity);
                 result.insert(
@@ -218,7 +256,7 @@ fn scan_indexed(
             }
         }
     }
-    (result, identities)
+    if stop() { None } else { Some((result, identities)) }
 }
 impl AppState {
     pub fn new(cfg: Config) -> Shared {
@@ -274,6 +312,7 @@ impl AppState {
             hydration_requested: std::sync::atomic::AtomicBool::new(false),
             last_video_request: std::sync::Mutex::new(None),
             active_video_streams: std::sync::atomic::AtomicUsize::new(0),
+            player_request_generation: std::sync::atomic::AtomicU64::new(0),
             tokens: Mutex::new(read_json(&data_dir().join("share_tokens.json"), json!({}))),
             views: Mutex::new(read_json(&data_dir().join("views.json"), json!({}))),
             app_state: Mutex::new(read_json(&data_dir().join("ui_state.json"), json!({}))),
@@ -289,6 +328,7 @@ impl AppState {
             ),
             probes: Semaphore::new(2),
             thumbnail_slots: Semaphore::new(4),
+            trim_frame_slots: Semaphore::new(1),
             metadata: Mutex::new(metadata),
             media_jobs: Mutex::new(HashMap::new()),
             edits: Mutex::new(()),
@@ -308,7 +348,15 @@ impl AppState {
     pub fn emit(&self, value: Value) {
         let _ = self.events.send(value);
     }
+    /// Periodic scans compete with video reads on network libraries. Explicit
+    /// user rescans and clip publication still call `rescan` directly.
+    pub(crate) async fn rescan_if_idle(self: &Arc<Self>) -> usize {
+        if self.video_busy() { 0 } else { self.rescan_inner(true).await }
+    }
     pub async fn rescan(self: &Arc<Self>) -> usize {
+        self.rescan_inner(false).await
+    }
+    async fn rescan_inner(self: &Arc<Self>, interrupt_for_video: bool) -> usize {
         if self.clip_writing.load(std::sync::atomic::Ordering::Acquire) {
             return 0;
         }
@@ -325,34 +373,38 @@ impl AppState {
             runtime::resolve_path(&cfg.output.directory),
             runtime::resolve_path(&cfg.output.image_directory),
         );
-        let ((files, mut identities), (images, image_identities)) =
+        let scanning_state = self.clone();
+        let Ok(Some(((files, mut identities), (images, image_identities)))) =
             tokio::task::spawn_blocking(move || {
+                let stop = || interrupt_for_video && scanning_state.video_busy();
                 let (mut files, mut identities) =
-                    scan_indexed(&directories.0, &["mp4", "mkv", "mov", "webm"]);
+                    scan_indexed_until(&directories.0, &["mp4", "mkv", "mov", "webm"], true, stop)?;
                 let (mut images, mut image_ids) =
-                    scan_indexed(&directories.1, &["png", "jpg", "jpeg"]);
-                crate::media_names::apply(
+                    scan_indexed_until(&directories.1, &["png", "jpg", "jpeg"], false, stop)?;
+                if stop() { return None; }
+                if !crate::media_names::apply_until(
                     &managed,
                     &directories.0,
                     false,
                     &mut files,
                     &mut identities,
-                );
-                crate::media_names::apply(
+                    stop,
+                ) { return None; }
+                if !crate::media_names::apply_until(
                     &managed,
                     &directories.1,
                     true,
                     &mut images,
                     &mut image_ids,
-                );
+                    stop,
+                ) { return None; }
                 if let Some(active) = active_session {
                     files.retain(|_, path| path != &active);
                     identities.remove(&active);
                 }
-                ((files, identities), (images, image_ids))
+                if stop() { None } else { Some(((files, identities), (images, image_ids))) }
             })
-            .await
-            .unwrap_or_default();
+            .await else { return 0; };
         if self.clip_writing.load(std::sync::atomic::Ordering::Acquire) {
             return 0;
         }
@@ -1262,7 +1314,7 @@ async fn serve_media(
     public: bool,
     req: Request<Body>,
 ) -> ApiResult {
-    if !["c", "v", "t", "i", "it"].contains(&kind) {
+    if !["c", "v", "t", "tf", "i", "it"].contains(&kind) || (public && kind == "tf") {
         return Err(missing());
     }
     if public && !s.cfg.read().await.sharing.enabled {
@@ -1309,6 +1361,10 @@ async fn serve_media(
         s.files.read().await.get(&slug).cloned()
     }
     .ok_or_else(missing)?;
+    if kind == "tf" {
+        let query = req.uri().query().unwrap_or("").to_owned();
+        return trim_frame(s, &path, &query).await;
+    }
     if kind == "c" {
         let (base, _) = s.public_base().await;
         let meta = s.meta(&path).await;
@@ -1370,7 +1426,13 @@ async fn serve_media(
             "-f".into(),
             "image2".into(),
         ];
-        let thumb = cached_media(&s, &path, "thumbs", "jpg", &suffix, args, 60, false).await?;
+        let thumb = match cached_media(&s, &path, "thumbs", "jpg", &suffix, args, 60, false).await {
+            Ok(path) => path,
+            Err(error) if error.downcast_ref::<ThumbnailPaused>().is_some() => {
+                return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, error.to_string()));
+            }
+            Err(error) => return Err(error.into()),
+        };
         return match identity {
             Some(identity) => thumbnail_file(thumb, identity, req).await,
             None => file(thumb, req).await,
@@ -1495,6 +1557,49 @@ async fn serve_media(
     }
     Ok(response)
 }
+
+/// Fallback for a pending trim when WebKit cannot capture its selected frame.
+/// Never reuse the ordinary thumbnail: it may show discarded footage.
+async fn trim_frame(s: Shared, path: &FsPath, query: &str) -> ApiResult {
+    let at = query.split('&').find_map(|part| part.strip_prefix("at="))
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0 && *value <= 86_400.0)
+        .ok_or_else(|| bad("invalid trim frame time"))?;
+    let version = query.split('&').find_map(|part| part.strip_prefix("v="))
+        .ok_or_else(|| bad("trim frame revision is required"))?;
+    let indexed = s.identity(path).await.ok_or_else(missing)?;
+    if version != format!("{}-{}", indexed.size, indexed.mtime_ns) {
+        return Err(bad("clip changed before trim frame capture"));
+    }
+    if let Some(duration) = s.cached_meta(path).await.and_then(|meta| meta["duration"].as_f64())
+        && at > duration + 0.1 {
+        return Err(bad("trim frame extends beyond the clip"));
+    }
+    let owned = path.to_path_buf();
+    let before = tokio::task::spawn_blocking(move || media::FileIdentity::read(&owned)).await
+        .map_err(anyhow::Error::from)?.map_err(anyhow::Error::from)?;
+    if before != indexed { return Err(bad("clip changed before trim frame capture")); }
+    // A selected trim frame must not wait behind cold gallery thumbnails.
+    let _slot = s.trim_frame_slots.acquire().await.map_err(anyhow::Error::from)?;
+    let args = ["ffmpeg".to_owned(), "-hide_banner".into(), "-loglevel".into(), "error".into(),
+        "-threads".into(), "1".into(), "-ss".into(), at.to_string(), "-i".into(),
+        path.to_string_lossy().into_owned(), "-map".into(), "0:v:0".into(), "-an".into(),
+        "-sn".into(), "-dn".into(), "-frames:v".into(), "1".into(), "-vf".into(),
+        "scale=w='min(320,iw)':h='min(180,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2".into(),
+        "-q:v".into(), "6".into(), "-threads:v".into(), "1".into(), "-f".into(),
+        "image2pipe".into(), "-vcodec".into(), "mjpeg".into(), "pipe:1".into()];
+    let output = media::run_command(&args, 30.0).await?;
+    let owned = path.to_path_buf();
+    let after = tokio::task::spawn_blocking(move || media::FileIdentity::read(&owned)).await
+        .map_err(anyhow::Error::from)?.map_err(anyhow::Error::from)?;
+    if after != before || !output.status.success() || output.stdout.is_empty() {
+        return Err(bad("could not capture the selected trim frame"));
+    }
+    let mut response = Response::new(Body::from(output.stdout));
+    response.headers_mut().insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("image/jpeg"));
+    response.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    Ok(response)
+}
 /// A thumbnail URL contains the source revision. Cache its small response in
 /// the browser instead of making the Wi-Fi client refetch on every visit.
 async fn thumbnail_file(
@@ -1524,10 +1629,18 @@ pub(crate) async fn indexed_cache_key(s: &Shared, path: &FsPath) -> String {
     if let Some(identity) = s.identity(path).await {
         identity_cache_key(path, identity)
     } else {
-        cache_key(path)
+        filesystem_cache_key(path).await.unwrap_or_else(|_| identity_cache_key(path, Default::default()))
     }
 }
 struct VideoActivity(Shared);
+#[derive(Debug)]
+struct ThumbnailPaused;
+impl std::fmt::Display for ThumbnailPaused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("thumbnail preparation paused during playback; retry")
+    }
+}
+impl std::error::Error for ThumbnailPaused {}
 impl Drop for VideoActivity {
     fn drop(&mut self) {
         self.0
@@ -1549,6 +1662,13 @@ async fn serve_video_file(
     req: Request<Body>,
     private: bool,
 ) -> ApiResult {
+    // Opening a file on a network share can itself take seconds. Count the
+    // request before that wait so background hydration and thumbnail work do
+    // not resume while playback is still trying to start.
+    state
+        .active_video_streams
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let activity = VideoActivity(state.clone());
     let mime = crate::media_names::mime(&state.media_format(&path).await);
     let session = req
         .uri()
@@ -1565,10 +1685,6 @@ async fn serve_video_file(
     } else {
         crate::media_stream::serve_as(path, req, mime).await?
     };
-    state
-        .active_video_streams
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let activity = VideoActivity(state);
     Ok(response.map(move |body| {
         Body::from_stream(body.into_data_stream().map(move |chunk| {
             let _keep_alive = &activity;
@@ -1589,6 +1705,7 @@ async fn cached_media(
     seconds: u64,
     transcode: bool,
 ) -> Result<PathBuf> {
+    let player_generation = s.player_request_generation.load(std::sync::atomic::Ordering::Acquire);
     let key = indexed_cache_key(s, source).await;
     let target = cache_dir().join(kind).join(format!("{key}{extra}.{ext}"));
     let lock = s.cache_lock(&target).await;
@@ -1604,7 +1721,7 @@ async fn cached_media(
         // that cannot start within 50ms and forcing exponential client retries.
         let slot = s.thumbnail_slots.acquire().await?;
         if s.thumbnails_paused() {
-            bail!("thumbnail preparation paused during playback; retry");
+            return Err(ThumbnailPaused.into());
         }
         slot
     };
@@ -1624,6 +1741,8 @@ async fn cached_media(
             },
         )
         .await?;
+    } else if kind == "thumbs" {
+        run_thumbnail_until_playback(s, args, seconds, player_generation).await?;
     } else {
         run_command(args, seconds).await?;
     }
@@ -1817,6 +1936,17 @@ async fn run_media_attempt_for(
 }
 pub async fn run_command(args: Vec<String>, seconds: u64) -> Result<()> {
     crate::encoding::run_video_job(&args, Duration::from_secs(seconds)).await
+}
+async fn run_thumbnail_until_playback(state: &Shared, args: Vec<String>, seconds: u64, generation: u64) -> Result<()> {
+    tokio::select! {
+        result = run_command(args, seconds) => result,
+        _ = async {
+            loop {
+                if state.player_request_generation.load(std::sync::atomic::Ordering::Acquire) != generation { break; }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        } => Err(ThumbnailPaused.into()),
+    }
 }
 fn start_uninstall() -> ApiResult {
     use std::os::unix::process::CommandExt;
@@ -2177,7 +2307,11 @@ async fn media_api(
             ok(record)
         }
         ("POST", ["playback-session"]) if !image => {
-            let id = s.playback_sessions.create(path).await?;
+            s.player_request_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            s.active_video_streams.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _activity = VideoActivity(s.clone());
+            let id = tokio::time::timeout(Duration::from_secs(5), s.playback_sessions.create(path))
+                .await.map_err(|_| bad("playback session preparation timed out"))??;
             ok(json!({"id":id}))
         }
         ("GET", []) => ok(if image {
@@ -2375,7 +2509,7 @@ async fn media_api(
             }
             let copy = body["copy"].as_bool().unwrap_or(false);
             let job_id = body["job_id"].as_str().filter(|id| !id.is_empty() && id.len() <= 128);
-            let identity = cache_key(&path);
+            let identity = filesystem_cache_key(&path).await?;
             s.emit(json!({"type":"trim_progress", "slug":slug, "job_id":job_id, "phase":"queued", "progress":0.0}));
             let clip_lock = {
                 let mut locks = s.trim_locks.lock().await;
@@ -2391,7 +2525,7 @@ async fn media_api(
             };
             let _clip_guard = clip_lock.lock().await;
             let slot = s.trim_slots.acquire().await.map_err(anyhow::Error::from)?;
-            if cache_key(&path) != identity {
+            if filesystem_cache_key(&path).await? != identity {
                 return Err(bad("the clip changed while this trim was queued; select the range again"));
             }
             s.emit(json!({"type":"trim_progress", "slug":slug, "job_id":job_id, "phase":"preparing", "progress":0.0}));
@@ -2404,7 +2538,8 @@ async fn media_api(
             let tags = HashMap::from([("vice_playlists".into(), wanted)]);
 
             let final_path = if copy {
-                trimmed_copy_path(&path)
+                let path = path.clone();
+                tokio::task::spawn_blocking(move || trimmed_copy_path(&path)).await.map_err(anyhow::Error::from)?
             } else {
                 path.clone()
             };
@@ -2426,8 +2561,16 @@ async fn media_api(
             // Encoding and staging can overlap, but publication must not
             // race the final identity check with another file edit.
             let _edit = s.edits.lock().await;
-            if cache_key(&path) != identity {
+            if filesystem_cache_key(&path).await? != identity {
                 return Err(bad("the clip changed while it was being trimmed; retry"));
+            }
+            // The library displays modification time as the clip's creation
+            // date. Preserve it when replacing the original file.
+            if !copy {
+                let original = path.clone();
+                let staged = tmp.0.clone();
+                tokio::task::spawn_blocking(move || preserve_clip_date(&original, &staged))
+                    .await.map_err(anyhow::Error::from)??;
             }
             let new_slug = if copy {
                 uuid::Uuid::new_v4().simple().to_string()
@@ -2917,7 +3060,7 @@ where
                 state.emit(json!({"type":"trim_progress", "slug":slug, "job_id":job_id, "phase":"queued", "progress":0.0}));
                 drop(slot);
                 slot = state.trim_slots.acquire_many(2).await.map_err(anyhow::Error::from)?;
-                if cache_key(path) != identity {
+                if filesystem_cache_key(path).await? != identity {
                     return Err(bad("the clip changed while this trim was queued; select the range again"));
                 }
                 state.emit(json!({"type":"trim_progress", "slug":slug, "job_id":job_id, "phase":"preparing", "progress":0.0}));
@@ -3467,6 +3610,154 @@ async fn start_export(s: Shared, body: Value) -> ApiResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn running_thumbnail_stops_when_playback_begins() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.output.directory = dir.path().to_string_lossy().into_owned();
+        cfg.output.image_directory = dir.path().to_string_lossy().into_owned();
+        let state = AppState::new(cfg);
+        let pid_file = dir.path().join("pid");
+        let args = vec!["sh".into(), "-c".into(), "echo $$ > \"$1\"; exec sleep 30".into(),
+            "thumbnail-test".into(), pid_file.to_string_lossy().into_owned()];
+        let task_state = state.clone();
+        let task = tokio::spawn(async move {run_thumbnail_until_playback(&task_state, args, 60, 0).await});
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !pid_file.exists() {tokio::time::sleep(Duration::from_millis(10)).await;}
+        }).await.expect("thumbnail process did not start");
+        let pid = std::fs::read_to_string(&pid_file).unwrap().trim().parse::<u32>().unwrap();
+        // Hover video traffic alone must not repeatedly cancel gallery jobs.
+        state.active_video_streams.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(!task.is_finished());
+        state.player_request_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let result = tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap();
+        assert!(result.is_err());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()
+                .and_then(|line| line.rsplit_once(") ").and_then(|(_, rest)| rest.chars().next()))
+                .is_some_and(|status| status != 'Z') {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("thumbnail process continued running");
+    }
+    #[tokio::test]
+    async fn unavailable_clip_directory_keeps_existing_index() {
+        let root = tempfile::tempdir().unwrap();
+        let clips = root.path().join("clips");
+        std::fs::create_dir(&clips).unwrap();
+        std::fs::write(clips.join("clip.mp4"), b"fixture").unwrap();
+        let mut cfg = Config::default();
+        cfg.output.directory = clips.to_string_lossy().into_owned();
+        cfg.output.image_directory = root.path().join("missing-images").to_string_lossy().into_owned();
+        let state = AppState::new(cfg);
+        assert!(state.files.read().await.contains_key("clip"));
+        std::fs::remove_dir_all(&clips).unwrap();
+        assert_eq!(state.rescan().await, 0);
+        assert!(state.files.read().await.contains_key("clip"));
+        std::fs::create_dir(&clips).unwrap();
+        std::fs::write(clips.join("new.mp4"), b"fixture").unwrap();
+        assert!(scan_indexed(&clips, &["mp4"]).0.contains_key("new"));
+    }
+    #[tokio::test]
+    async fn trim_frame_uses_selected_time_and_rejects_changed_source() {
+        use std::io::Write;
+        if runtime::which("ffmpeg").is_none() { return; }
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("clip.mp4");
+        let encoded = std::process::Command::new("ffmpeg").args([
+            "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=red:s=64x64:r=10:d=1",
+            "-f", "lavfi", "-i", "color=blue:s=64x64:r=10:d=1", "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1:a=0[out]", "-map", "[out]", "-c:v", "libx264",
+            "-threads", "1", "-pix_fmt", "yuv420p", "-y",
+        ]).arg(&source).output().unwrap();
+        assert!(encoded.status.success(), "{}", String::from_utf8_lossy(&encoded.stderr));
+        let mut cfg = Config::default();
+        cfg.output.directory = dir.path().to_string_lossy().into_owned();
+        cfg.output.image_directory = dir.path().to_string_lossy().into_owned();
+        let state = AppState::new(cfg);
+        let identity = state.identity(&source).await.unwrap();
+        let revision = format!("{}-{}", identity.size, identity.mtime_ns);
+        let query = format!("at=1.2&v={revision}");
+        let _gallery_busy = state.thumbnail_slots.acquire_many(4).await.unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), trim_frame(state.clone(), &source, &query))
+            .await.expect("selected frame waited behind gallery thumbnails").unwrap();
+        assert_eq!(response.headers()[axum::http::header::CONTENT_TYPE], "image/jpeg");
+        let jpeg = axum::body::to_bytes(response.into_body(), 1_000_000).await.unwrap();
+        let mut decoder = std::process::Command::new("ffmpeg").args([
+            "-hide_banner", "-loglevel", "error", "-f", "image2pipe", "-i", "pipe:0", "-vf", "scale=1:1",
+            "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+        ]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        decoder.stdin.take().unwrap().write_all(&jpeg).unwrap();
+        let pixel = decoder.wait_with_output().unwrap();
+        assert!(pixel.status.success());
+        assert!(pixel.stdout[2] > 180 && pixel.stdout[0] < 60, "expected blue selected frame: {:?}", pixel.stdout);
+        assert!(trim_frame(state.clone(), &source, "at=1.2&v=0-0").await.is_err());
+        std::fs::write(&source, b"replacement").unwrap();
+        assert!(trim_frame(state.clone(), &source, &query).await.is_err());
+    }
+    #[test]
+    fn interrupted_scan_does_not_publish_a_partial_library() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.mp4", "b.mp4", "c.mp4"] {
+            std::fs::write(dir.path().join(name), b"fixture").unwrap();
+        }
+        let checks = std::cell::Cell::new(0);
+        let result = scan_indexed_until(dir.path(), &["mp4"], false, || {
+            checks.set(checks.get() + 1);
+            checks.get() >= 2
+        });
+        assert!(result.is_none());
+        assert_eq!(scan_indexed(dir.path(), &["mp4"]).0.len(), 3);
+    }
+    #[tokio::test]
+    async fn periodic_rescan_waits_for_video() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.output.directory = dir.path().to_string_lossy().into_owned();
+        cfg.output.image_directory = dir.path().to_string_lossy().into_owned();
+        let state = AppState::new(cfg);
+        std::fs::write(dir.path().join("first.mp4"), b"fixture").unwrap();
+        state.active_video_streams.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(state.rescan_if_idle().await, 0);
+        assert!(state.files.read().await.is_empty());
+        state.active_video_streams.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    #[tokio::test]
+    async fn video_activity_covers_slow_open_and_cancellation() {
+        let state = AppState::new(Config::default());
+        let lock = state.managed_names.write().await;
+        let task_state = state.clone();
+        let task = tokio::spawn(async move {
+            serve_video_file(task_state, PathBuf::from("/missing/clip.mp4"),
+                Request::new(Body::empty()), false).await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.active_video_streams.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert!(state.video_busy());
+        assert!(state.thumbnails_paused());
+        task.abort();
+        let _ = task.await;
+        drop(lock);
+        assert_eq!(state.active_video_streams.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+    #[test]
+    fn replacement_keeps_library_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.mp4");
+        let staged = dir.path().join("staged.mp4");
+        std::fs::write(&original, b"original").unwrap();
+        std::fs::write(&staged, b"trimmed").unwrap();
+        let date = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        std::fs::OpenOptions::new().write(true).open(&original).unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(date)).unwrap();
+        preserve_clip_date(&original, &staged).unwrap();
+        std::fs::rename(&staged, &original).unwrap();
+        assert_eq!(std::fs::metadata(&original).unwrap().modified().unwrap(), date);
+    }
     #[test]
     fn gpu_session_capacity_errors_are_retryable() {
         assert!(gpu_capacity_error("Cannot open encode session: out of memory (10)"));

@@ -4,6 +4,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -21,15 +22,18 @@ import {useRenameClip} from './clipActions';
 import {useStore} from './store';
 import {t} from '../lib/i18n';
 import {onWsMessage} from '../lib/ws';
+import {ThumbnailPause} from '../lib/thumbnailPause';
 
 interface Playback {
-  thumbnailsPaused: boolean;
   openViewer: (slug: string) => void;
   openTrim: (slug: string) => void;
   openShare: (slug: string) => void;
 }
 
+type PendingTrims = Record<string, {duration: number; name: string; preview: string | null}>;
 const PlaybackContext = createContext<Playback | null>(null);
+const PendingTrimsContext = createContext<PendingTrims | null>(null);
+const ThumbnailPauseContext = createContext<ThumbnailPause | null>(null);
 
 /**
  * Owns the viewer and the trim modal, so any screen can open a clip without
@@ -47,6 +51,8 @@ export function PlaybackProvider({children}: {children: ReactNode}) {
   const [manualCopy, setManualCopy] = useState<string | null>(null);
   const [shareSlug, setShareSlug] = useState<string | null>(null);
   const [trimJobs, setTrimJobs] = useState<Record<string, {name: string; progress: number | null; phase?: string; encoder?: string}>>({});
+  const [pendingTrims, setPendingTrims] = useState<PendingTrims>({});
+  const [thumbnailPause] = useState(() => new ThumbnailPause());
   useEffect(() => onWsMessage(msg => {
     if (msg.type !== 'trim_progress' || !msg.job_id || !Number.isFinite(msg.progress)) return;
     const id = msg.job_id;
@@ -56,25 +62,31 @@ export function PlaybackProvider({children}: {children: ReactNode}) {
   const viewerClip = clips.find(c => c.slug === viewerSlug) ?? null;
   const trimClip = clips.find(c => c.slug === trimSlug) ?? null;
   const shareClip = clips.find(c => c.slug === shareSlug) ?? null;
+  useLayoutEffect(() => {
+    thumbnailPause.setPaused(viewerClip !== null || trimClip !== null);
+  }, [thumbnailPause, viewerClip !== null, trimClip !== null]);
+  useEffect(() => () => thumbnailPause.dispose(), [thumbnailPause]);
+  const playableClips = useMemo(() => clips.filter(c => !pendingTrims[c.slug]), [clips, pendingTrims]);
 
   const openViewer = useCallback((slug: string) => {
+    if (pendingTrims[slug]) return;
     // Card previews keep decoding behind the scrim otherwise, and they are
     // muted, so nothing on screen would explain the extra load.
     stopHoverPreview();
     setViewerSlug(slug);
-  }, []);
+  }, [pendingTrims]);
 
   // Prioritize the selected clip if its library metadata is still cold.
   useEffect(() => {
-    if (!viewerSlug) return;
+    if (!viewerSlug || !viewerClip?.metadata_pending) return;
     let live = true;
     void api.clipInfo(viewerSlug).then(clip => {
       if (live) dispatch({type: 'ws', msg: {type: 'clip_saved', clip}});
     }).catch(err => console.debug('Reading clip details failed', err));
     return () => {live = false;};
-  }, [viewerSlug, dispatch]);
+  }, [viewerSlug, viewerClip?.metadata_pending, dispatch]);
 
-  const openTrim = useCallback((slug: string) => {stopHoverPreview(); setTrimSlug(slug);}, []);
+  const openTrim = useCallback((slug: string) => {if (!pendingTrims[slug]) {stopHoverPreview(); setTrimSlug(slug);}}, [pendingTrims]);
 
   // Highlights belong to the clip on screen, so they reload whenever it does.
   useEffect(() => {
@@ -145,18 +157,26 @@ export function PlaybackProvider({children}: {children: ReactNode}) {
     [notify],
   );
 
-  const replaceTrim = useCallback((clip: Clip, start: number, end: number, name: string | null) => {
+  const replaceTrim = useCallback((clip: Clip, start: number, end: number, name: string | null, preview: string | null) => {
     const jobId = newTrimJobId();
+    // If WebKit cannot draw the selected frame into a canvas, request that
+    // exact frame from the daemon rather than showing the original thumbnail.
+    const revision = new URL(clip.video_url, window.location.href).searchParams.get('v');
+    const fallback = revision ? `/tf/${encodeURIComponent(clip.slug)}?at=${encodeURIComponent(String(start))}&v=${encodeURIComponent(revision)}` : null;
+    setPendingTrims(jobs => ({...jobs, [clip.slug]: {duration: end - start, name: name || clipTitle(clip), preview: preview ?? fallback}}));
     setTrimJobs(jobs => ({...jobs, [jobId]: {name: clipTitle(clip), progress: null, phase: 'queued'}}));
     setTrimSlug(null);
     setViewerSlug(null);
     void api.trimClip(clip.slug, start, end, false, jobId).then(async () => {
-      if (name && name !== clipTitle(clip)) rename(clip, name);
-      say(t('trim.saved'), name ?? clipTitle(clip));
+      // Keep the card unavailable until the requested rename has completed as
+      // well, so the subsequent refresh cannot race the rename operation.
+      const renamed = name && name !== clipTitle(clip) ? await rename(clip, name) : null;
+      say(t('trim.saved'), renamed ? clipTitle(renamed) : clipTitle(clip));
       await refreshClips().catch(err => console.debug('Refreshing clips after trim failed', err));
     }).catch((err: Error) => say(t('trim.errTrim'), err.message || t('trim.failed'), 'error'))
       .finally(() => {
         setTrimJobs(jobs => {const next = {...jobs}; delete next[jobId]; return next;});
+        setPendingTrims(jobs => {const next = {...jobs}; delete next[clip.slug]; return next;});
       });
   }, [rename, say, refreshClips]);
 
@@ -192,12 +212,12 @@ export function PlaybackProvider({children}: {children: ReactNode}) {
   );
 
   const value = useMemo<Playback>(
-    () => ({openViewer, openTrim, openShare: setShareSlug, thumbnailsPaused: viewerClip !== null || trimClip !== null}),
-    [openViewer, openTrim, viewerClip !== null, trimClip !== null],
+    () => ({openViewer, openTrim, openShare: setShareSlug}),
+    [openViewer, openTrim],
   );
 
   return (
-    <PlaybackContext.Provider value={value}>
+    <PlaybackContext.Provider value={value}><PendingTrimsContext.Provider value={pendingTrims}><ThumbnailPauseContext.Provider value={thumbnailPause}>
       {children}
 
       <div className="trim-jobs" aria-live="polite">
@@ -211,7 +231,7 @@ export function PlaybackProvider({children}: {children: ReactNode}) {
 
       <Viewer
         clip={viewerClip}
-        clips={clips}
+        clips={playableClips}
         highlights={highlights}
         onHighlightsChange={setHighlights}
         onSelect={setViewerSlug}
@@ -283,8 +303,18 @@ export function PlaybackProvider({children}: {children: ReactNode}) {
         <p>{t('viewer.copyLinkBody')}</p>
         <textarea className="manual-copy" readOnly value={manualCopy ?? ''} rows={3} />
       </Modal>
-    </PlaybackContext.Provider>
+    </ThumbnailPauseContext.Provider></PendingTrimsContext.Provider></PlaybackContext.Provider>
   );
+}
+
+export function usePendingTrim(slug: string): PendingTrims[string] | undefined {
+  return useContext(PendingTrimsContext)?.[slug];
+}
+
+export function useThumbnailPause(): ThumbnailPause {
+  const pause = useContext(ThumbnailPauseContext);
+  if (!pause) throw new Error('useThumbnailPause was called outside the provider');
+  return pause;
 }
 
 export function usePlayback(): Playback {

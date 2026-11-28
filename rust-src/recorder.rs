@@ -416,6 +416,13 @@ fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter()
         .any(|a| a == flag || a.starts_with(&format!("{flag}=")))
 }
+fn default_gsr_rate(args: &[String]) -> Vec<String> {
+    if has_flag(args, "-q") || has_flag(args, "-bm") || has_flag(args, "-ffmpeg-video-opts") {
+        Vec::new()
+    } else {
+        strings(&["-bm", "cbr", "-q", "20000"])
+    }
+}
 pub fn sanitize_gsr_args(args: &[String], blocked: &[&str]) -> Vec<String> {
     let mut output = vec![];
     let mut i = 0;
@@ -767,6 +774,7 @@ pub struct Recorder {
     segments: Option<SegmentEngine>,
     segment_template: Option<Vec<String>>,
     gsr_codec: Option<String>,
+    gsr_default_rate: bool,
     session: Option<Capture>,
     session_path: Option<PathBuf>,
     session_start: Option<Instant>,
@@ -788,6 +796,7 @@ impl Recorder {
             segments: None,
             segment_template: None,
             gsr_codec: None,
+            gsr_default_rate: true,
             session: None,
             session_path: None,
             session_start: None,
@@ -865,6 +874,16 @@ impl Recorder {
         if !has_flag(&extra, "-f") {
             cmd.extend(["-f".into(), rc.fps.to_string()]);
         }
+        // Older recorder builds may not support bitrate mode. Preserve their
+        // existing behavior when their help does not advertise the option.
+        let rate = default_gsr_rate(&extra);
+        if self.gsr_default_rate && !rate.is_empty() {
+            let mut help = gsr_prefix(&rc.gsr_source).await?;
+            help.push("--help".into());
+            if output(&help, 3).await.is_ok_and(|out| combined(&out).contains("-bm")) {
+                cmd.extend(rate);
+            }
+        }
         if !has_flag(&extra, "-s") {
             if let Some(res) = &rc.resolution {
                 if valid_resolution(res) {
@@ -918,6 +937,38 @@ impl Recorder {
         );
         Ok(cmd)
     }
+    async fn start_gsr_candidate(&mut self, cpu: bool, codec: Option<&str>) -> Result<Capture> {
+        // Each encoder gets an independent chance to use the size limit.
+        self.gsr_default_rate = true;
+        let command = self.build_gsr_cmd(None, cpu, codec).await?;
+        let extra = shell_words::split(&self.cfg.recording.gsr_args)
+            .context("invalid recording.gsr_args quoting")?;
+        let injected_rate = !default_gsr_rate(&extra).is_empty()
+            && command.windows(2).any(|pair| pair == ["-bm", "cbr"]);
+        let mut capture = Capture::spawn(command).await?;
+        match capture.startup_check().await {
+            Ok(()) => return Ok(capture),
+            Err(first_error) => {
+                let _ = capture.stop().await;
+                if !injected_rate {
+                    return Err(first_error);
+                }
+                self.gsr_default_rate = false;
+                tracing::warn!("GSR startup failed with the default bitrate limit; retrying without it");
+                let mut retry = Capture::spawn(self.build_gsr_cmd(None, cpu, codec).await?).await?;
+                match retry.startup_check().await {
+                    Ok(()) => {
+                        tracing::warn!("GSR is recording without the default bitrate limit; clips may be larger");
+                        Ok(retry)
+                    }
+                    Err(retry_error) => {
+                        let _ = retry.stop().await;
+                        Err(retry_error.context(format!("initial attempt with bitrate limit failed: {first_error}")))
+                    }
+                }
+            }
+        }
+    }
     pub async fn start(&mut self) -> Result<()> {
         if self.is_healthy() {
             return Ok(());
@@ -949,40 +1000,29 @@ impl Recorder {
             self.cpu_fallback = false;
             self.codec_fallback = false;
             self.gsr_codec = None;
+            self.gsr_default_rate = true;
             let prefix = gsr_prefix(&self.cfg.recording.gsr_source).await?;
             let available = supported_codecs(&prefix).await;
             let mut codec = choose_codec(&self.cfg.recording, &available, None);
-            let mut capture =
-                Capture::spawn(self.build_gsr_cmd(None, false, codec.as_deref()).await?).await?;
-            let mut result = capture.startup_check().await;
+            let mut result = self.start_gsr_candidate(false, codec.as_deref()).await;
             if let Err(error) = &result {
-                let detail = error.to_string();
-                let _ = capture.stop().await;
+                let detail = format!("{error:#}");
                 if encoder_failure(&detail) {
                     let avoid = codec.as_deref().unwrap_or("h264");
                     let alt = choose_codec(&self.cfg.recording, &available, Some(avoid));
                     if alt.is_some() && alt != codec {
                         codec = alt;
-                        capture = Capture::spawn(
-                            self.build_gsr_cmd(None, false, codec.as_deref()).await?,
-                        )
-                        .await?;
-                        result = capture.startup_check().await;
+                        result = self.start_gsr_candidate(false, codec.as_deref()).await;
                         self.codec_fallback = result.is_ok();
-                        if result.is_err() {
-                            let _ = capture.stop().await;
-                        }
                     }
                     if result.is_err() {
                         tracing::warn!("GPU encoder failed; attempting CPU capture: {detail}");
-                        capture =
-                            Capture::spawn(self.build_gsr_cmd(None, true, None).await?).await?;
-                        result = capture.startup_check().await;
+                        result = self.start_gsr_candidate(true, None).await;
                         self.cpu_fallback = result.is_ok();
                     }
                 }
             }
-            result?;
+            let capture = result?;
             self.gsr_codec = if self.cpu_fallback { None } else { codec };
             self.capture = Some(capture);
             return Ok(());
@@ -1658,6 +1698,12 @@ pub fn encoder_flags(encoder: &str, crf: i64, depth: &str) -> Vec<String> {
             },
         ]));
     }
+    // CRF and NVENC CQ remain quality-driven on simple scenes, but cap their
+    // short-term rate to avoid unbounded high-motion recordings. VAAPI's CQP
+    // ignores VBV limits, so don't pretend these options constrain it.
+    if (matches!(encoder, "libx264" | "libx265") || encoder.ends_with("_nvenc")) && crf > 0 {
+        flags.extend(strings(&["-maxrate", "20M", "-bufsize", "40M"]));
+    }
     flags
 }
 pub async fn choose_encoder(preferred: &str) -> String {
@@ -1676,20 +1722,87 @@ async fn capture_candidates(
     backend: &str,
     command: &[String],
 ) -> Vec<Vec<String>> {
-    if rc.encoder != "auto" {
-        return vec![command.to_vec()];
+    if backend == "wf-recorder" {
+        let fallback = if rc.encoder == "auto" {
+            Some(choose_encoder("auto").await)
+        } else {
+            None
+        };
+        return wf_command_candidates(command, fallback.as_deref(), rc.crf);
     }
     if backend == "ffmpeg" {
-        return crate::encoding::recording_command_candidates(command, &rc.video_codec).await;
-    }
-    if backend == "wf-recorder" {
-        let h264 = choose_encoder("auto").await;
-        return wf_command_candidates(command, &h264);
+        let originals = if rc.encoder == "auto" {
+            crate::encoding::recording_command_candidates(command, &rc.video_codec).await
+        } else {
+            vec![command.to_vec()]
+        };
+        return ffmpeg_recording_rate_candidates(originals, rc.crf);
     }
     vec![command.to_vec()]
 }
-fn wf_command_candidates(command: &[String], h264: &str) -> Vec<Vec<String>> {
-    let mut commands = vec![command.to_vec()];
+fn ffmpeg_recording_rate_candidates(originals: Vec<Vec<String>>, crf: i64) -> Vec<Vec<String>> {
+    let mut result = Vec::new();
+    for original in originals {
+        // Only change the default quality setting. A configured CRF (including
+        // lossless) remains a constant-quality request.
+        let vaapi = original.windows(2).any(|pair| pair[0] == "-c:v" && pair[1].ends_with("_vaapi"));
+        let has_bitrate = original.iter().any(|s| matches!(s.as_str(), "-b:v" | "-b:v:0" | "-vb"));
+        if crf == 23 && vaapi && !has_bitrate {
+            let mut bounded = original.clone();
+            if let Some(index) = bounded.iter().position(|s| s == "-qp") {
+                bounded.drain(index..(index + 2).min(bounded.len()));
+            }
+            if let Some(index) = bounded.iter().position(|s| s == "-rc_mode") {
+                if bounded.get(index + 1).is_some_and(|s| s == "CQP") {
+                    bounded[index + 1] = "VBR".into();
+                } else {
+                    result.push(original);
+                    continue;
+                }
+            } else {
+                let output = bounded.len() - 1;
+                bounded.splice(output..output, strings(&["-rc_mode", "VBR"]));
+            }
+            let output = bounded.len() - 1;
+            let mut rate = strings(&["-b:v", "20M"]);
+            if !bounded.iter().any(|s| s == "-maxrate") { rate.extend(strings(&["-maxrate", "20M"])); }
+            if !bounded.iter().any(|s| s == "-bufsize") { rate.extend(strings(&["-bufsize", "40M"])); }
+            bounded.splice(output..output, rate);
+            result.push(bounded);
+        }
+        result.push(original);
+    }
+    result
+}
+fn wf_command_candidates(command: &[String], h264: Option<&str>, crf: i64) -> Vec<Vec<String>> {
+    fn add(commands: &mut Vec<Vec<String>>, command: Vec<String>, crf: i64) {
+        let codec = command.windows(2).find(|pair| pair[0] == "-c").map(|pair| pair[1].as_str());
+        // These are libavcodec AVOptions, passed by wf-recorder with -p.
+        // Keep the same encoder without these parameters as a compatibility
+        // fallback for older wf-recorder/FFmpeg versions.
+        let custom_rate = command.windows(2).any(|pair| {
+            pair[0] == "-p" && ["crf=", "cq=", "qp=", "rc=", "rc_mode=", "b=", "bit_rate=", "maxrate=", "bufsize="].iter().any(|prefix| pair[1].starts_with(prefix))
+        });
+        if codec.is_some_and(|name| name.ends_with("_vaapi")) && crf == 23 && !custom_rate {
+            let mut bounded = command.clone();
+            bounded.extend(strings(&["-p", "rc_mode=VBR", "-p", "b=20000000", "-p", "maxrate=20000000", "-p", "bufsize=40000000"]));
+            if !commands.contains(&bounded) { commands.push(bounded); }
+        }
+        if matches!(codec, Some("libx264" | "libx265")) && crf > 0 && !custom_rate {
+            let mut bounded = command.clone();
+            bounded.extend(["-p".into(), format!("crf={crf}"), "-p".into(), "maxrate=20000000".into(), "-p".into(), "bufsize=40000000".into()]);
+            if !commands.contains(&bounded) { commands.push(bounded); }
+        }
+        if codec.is_some_and(|name| name.ends_with("_nvenc")) && crf > 0 && !custom_rate {
+            let mut bounded = command.clone();
+            bounded.extend(["-p".into(), "rc=vbr".into(), "-p".into(), format!("cq={crf}"), "-p".into(), "maxrate=20000000".into(), "-p".into(), "bufsize=40000000".into()]);
+            if !commands.contains(&bounded) { commands.push(bounded); }
+        }
+        if !commands.contains(&command) { commands.push(command); }
+    }
+    let mut commands = Vec::new();
+    add(&mut commands, command.to_vec(), crf);
+    let Some(h264) = h264 else { return commands; };
     for encoder in [h264, "libx264"] {
         if commands.iter().any(|candidate| {
             candidate
@@ -1703,9 +1816,7 @@ fn wf_command_candidates(command: &[String], h264: &str) -> Vec<Vec<String>> {
         if encoder.ends_with("_vaapi") {
             fallback.extend(strings(&["-d", "/dev/dri/renderD128"]));
         }
-        if !commands.contains(&fallback) {
-            commands.push(fallback);
-        }
+        add(&mut commands, fallback, crf);
     }
     commands
 }
@@ -2322,6 +2433,171 @@ pub async fn capture_screenshot(cfg: &Config) -> Result<PathBuf> {
 mod tests {
     use super::*;
     #[test]
+    fn gsr_rate_fallback_runs_in_isolated_process() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("gpu-screen-recorder");
+        std::fs::write(&script, r#"#!/bin/sh
+case "$1" in
+  --help) echo '-bm'; exit 0;;
+  --info) printf 'section=video_codecs\nhevc\nh264\n'; exit 0;;
+esac
+printf '%s\n' "$*" >> "$VICE_FAKE_LOG"
+scenario=$(cat "$VICE_FAKE_DIR/scenario" 2>/dev/null)
+case "$scenario:$*" in
+  alt:*' -k hevc '*) echo 'failed to create encoder' >&2; exit 1;;
+  cpu:*' -k hevc '*|cpu:*' -k h264 '*) echo 'failed to create encoder' >&2; exit 1;;
+esac
+case " $* " in
+  *' -bm cbr '*) echo 'bitrate mode failed' >&2; exit 1;;
+  *' -q ultra '*) echo 'custom quality failed' >&2; exit 1;;
+esac
+trap 'exit 0' INT TERM
+while :; do sleep 0.1 & wait $!; done
+"#).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap_or_default());
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "recorder::tests::gsr_rate_fallback_child", "--nocapture"])
+            .env("PATH", path)
+            .env("VICE_FAKE_DIR", dir.path())
+            .env("VICE_FAKE_LOG", dir.path().join("calls"))
+            .env("VICE_DATA_DIR", dir.path().join("data"))
+            .env("VICE_CACHE_DIR", dir.path().join("cache"))
+            .env("VICE_CONFIG", dir.path().join("config.toml"))
+            .output().unwrap();
+        assert!(result.status.success(), "{}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn gsr_rate_fallback_child() {
+        let dir = PathBuf::from(std::env::var_os("VICE_FAKE_DIR").unwrap());
+        let mut cfg = Config::default();
+        cfg.recording.backend = "gsr".into();
+        cfg.recording.gsr_source = "native".into();
+        cfg.recording.gsr_replay_storage = "ram".into();
+        cfg.recording.capture_audio = false;
+        cfg.recording.capture_microphone = false;
+        cfg.output.directory = dir.join("clips").to_string_lossy().into_owned();
+        let mut recorder = Recorder::new(cfg.clone());
+        recorder.start().await.unwrap();
+        assert!(!recorder.gsr_default_rate);
+        recorder.start_session().await.unwrap();
+        recorder.session.take().unwrap().stop().await.unwrap();
+        recorder.stop().await.unwrap();
+        let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
+        let lines: Vec<_> = calls.lines().collect();
+        assert_eq!(lines.len(), 3, "{calls}");
+        assert!(lines[0].contains("-bm cbr -q 20000"));
+        assert!(!lines[1].contains("-bm"));
+        assert!(!lines[2].contains("-bm"));
+        std::fs::write(dir.join("calls"), "").unwrap();
+        cfg.recording.gsr_args = "-q ultra".into();
+        let mut recorder = Recorder::new(cfg);
+        assert!(recorder.start().await.is_err());
+        let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
+        assert_eq!(calls.lines().count(), 1, "{calls}");
+        assert!(calls.contains("-q ultra"));
+        assert!(!calls.contains("-bm"));
+
+        // A different codec can reject the injected mode even after the first
+        // codec has failed in both modes. The working mode must also be used
+        // for a session recording.
+        cfg = Config::default();
+        cfg.recording.backend = "gsr".into();
+        cfg.recording.gsr_source = "native".into();
+        cfg.recording.gsr_replay_storage = "ram".into();
+        cfg.recording.capture_audio = false;
+        cfg.recording.capture_microphone = false;
+        cfg.output.directory = dir.join("clips").to_string_lossy().into_owned();
+        for (scenario, expected) in [("alt", "-k h264"), ("cpu", "-encoder cpu")] {
+            std::fs::write(dir.join("scenario"), scenario).unwrap();
+            std::fs::write(dir.join("calls"), "").unwrap();
+            let mut recorder = Recorder::new(cfg.clone());
+            recorder.start().await.unwrap();
+            assert!(!recorder.gsr_default_rate);
+            assert_eq!(recorder.cpu_fallback, scenario == "cpu");
+            recorder.start_session().await.unwrap();
+            recorder.session.take().unwrap().stop().await.unwrap();
+            recorder.stop().await.unwrap();
+            let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
+            let lines: Vec<_> = calls.lines().collect();
+            assert_eq!(lines.len(), if scenario == "alt" { 5 } else { 7 }, "{calls}");
+            assert!(lines[lines.len() - 3].contains(expected), "{calls}");
+            assert!(lines[lines.len() - 3].contains("-bm cbr"), "{calls}");
+            for line in &lines[lines.len() - 2..] {
+                assert!(line.contains(expected), "{calls}");
+                assert!(!line.contains("-bm"), "{calls}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn gsr_replay_and_session_commands_use_default_rate_and_preserve_overrides() {
+        let mut cfg = Config::default();
+        cfg.recording.gsr_source = "native".into();
+        cfg.recording.gsr_replay_storage = "ram".into();
+        let supports_rate = output(&strings(&["gpu-screen-recorder", "--help"]), 3).await
+            .is_ok_and(|out| combined(&out).contains("-bm"));
+        let recorder = Recorder::new(cfg.clone());
+        for path in [None, Some(Path::new("/tmp/vice-test-session.mp4"))] {
+            let command = recorder.build_gsr_cmd(path, false, Some("hevc")).await.unwrap();
+            assert_eq!(command.windows(2).any(|pair| pair == ["-bm", "cbr"]), supports_rate);
+            assert_eq!(command.windows(2).any(|pair| pair == ["-q", "20000"]), supports_rate);
+        }
+        cfg.recording.gsr_args = "-bm qp -q high".into();
+        let command = Recorder::new(cfg).build_gsr_cmd(None, false, Some("hevc")).await.unwrap();
+        assert!(command.windows(2).any(|pair| pair == ["-bm", "qp"]));
+        assert!(command.windows(2).any(|pair| pair == ["-q", "high"]));
+        assert!(!command.iter().any(|arg| arg == "20000"));
+    }
+    #[test]
+    fn gsr_default_rate_is_bounded_without_overriding_user_options() {
+        assert_eq!(default_gsr_rate(&[]), strings(&["-bm", "cbr", "-q", "20000"]));
+        assert!(default_gsr_rate(&strings(&["-q", "ultra"])).is_empty());
+        assert!(default_gsr_rate(&strings(&["-bm=cbr", "-q=30000"])).is_empty());
+        assert!(default_gsr_rate(&strings(&["-bm", "qp"])).is_empty());
+        assert!(default_gsr_rate(&strings(&["-ffmpeg-video-opts", "rc_mode=CQP;qp=16"])).is_empty());
+    }
+    #[test]
+    fn ffmpeg_quality_modes_bound_rate_without_changing_copy_or_vaapi() {
+        for encoder in ["libx264", "libx265", "h264_nvenc", "hevc_nvenc"] {
+            let flags = encoder_flags(encoder, 23, "8");
+            assert!(flags.windows(2).any(|pair| pair == ["-maxrate", "20M"]), "{encoder}");
+            assert!(flags.windows(2).any(|pair| pair == ["-bufsize", "40M"]), "{encoder}");
+            let quality_flag = if encoder.ends_with("_nvenc") { "-cq" } else { "-crf" };
+            assert!(flags.windows(2).any(|pair| pair == [quality_flag, "23"]), "{encoder}");
+        }
+        for encoder in ["copy", "h264_vaapi", "hevc_vaapi"] {
+            assert!(!encoder_flags(encoder, 23, "8").iter().any(|flag| flag == "-maxrate"));
+        }
+        assert!(!encoder_flags("libx264", 0, "8").iter().any(|flag| flag == "-maxrate"));
+    }
+    #[test]
+    fn ffmpeg_crf_limit_reduces_high_motion_without_filling_simple_video() {
+        let Some(ffmpeg) = crate::runtime::which("ffmpeg") else { return; };
+        let dir = tempfile::tempdir().unwrap();
+        let encode = |filter: &str, bounded: bool, name: &str| {
+            let path = dir.path().join(name);
+            let mut flags = encoder_flags("libx264", 8, "8");
+            if !bounded {
+                flags.retain(|part| !matches!(part.as_str(), "-maxrate" | "20M" | "-bufsize" | "40M"));
+            }
+            let status = std::process::Command::new(&ffmpeg)
+                .args(["-v", "error", "-f", "lavfi", "-i", filter, "-t", "3"])
+                .args(flags).args(["-an", "-y"]).arg(&path).status().unwrap();
+            assert!(status.success());
+            std::fs::metadata(path).unwrap().len()
+        };
+        let moving = "testsrc2=size=640x360:rate=30,noise=alls=80:allf=t+u";
+        let unbounded = encode(moving, false, "unbounded.mp4");
+        let bounded = encode(moving, true, "bounded.mp4");
+        let simple = encode("color=c=black:size=640x360:rate=30", true, "simple.mp4");
+        assert!(bounded * 5 < unbounded * 4, "limited={bounded}, unlimited={unbounded}");
+        assert!(simple * 10 < bounded, "simple={simple}, limited={bounded}");
+    }
+    #[test]
     fn auto_backend_fallback_matches_session_and_preserves_explicit_selection() {
         let wayland = BackendAvailability {
             gsr: false,
@@ -2521,10 +2797,12 @@ mod tests {
             "-o",
             "DP-1",
         ]);
-        let candidates = wf_command_candidates(&command, "h264_vaapi");
-        assert_eq!(candidates[0], command);
+        let candidates = wf_command_candidates(&command, Some("h264_vaapi"), 23);
+        assert!(candidates[0].windows(2).any(|pair| pair == ["-p", "rc_mode=VBR"]));
+        assert!(candidates[0].windows(2).any(|pair| pair == ["-p", "b=20000000"]));
+        assert_eq!(candidates[1], command);
         assert!(
-            candidates[1]
+            candidates[2]
                 .windows(2)
                 .any(|pair| pair == ["-c", "h264_vaapi"])
         );
@@ -2533,6 +2811,52 @@ mod tests {
         assert!(!cpu.iter().any(|arg| arg == "-d" || arg == "hevc_vaapi"));
         assert!(cpu.windows(2).any(|pair| pair == ["-f", "/tmp/new.mp4"]));
         assert!(cpu.windows(2).any(|pair| pair == ["-o", "DP-1"]));
+        let bounded_cpu = &candidates[candidates.len() - 2];
+        assert!(bounded_cpu.windows(2).any(|pair| pair == ["-p", "crf=23"]));
+        assert!(bounded_cpu.windows(2).any(|pair| pair == ["-p", "maxrate=20000000"]));
+        assert!(bounded_cpu.windows(2).any(|pair| pair == ["-p", "bufsize=40000000"]));
+        assert!(!cpu.iter().any(|part| part.starts_with("maxrate=")));
+        assert!(!candidates[1].iter().any(|part| part.starts_with("maxrate=")));
+        assert_eq!(wf_command_candidates(&command, None, 18), vec![command.clone()]);
+        let mut custom = command;
+        custom.extend(strings(&["-p", "qp=16"]));
+        assert_eq!(wf_command_candidates(&custom, None, 23), vec![custom]);
+    }
+    #[test]
+    fn ffmpeg_vaapi_vbr_has_constant_quality_fallback_and_respects_explicit_quality() {
+        let original = strings(&["ffmpeg", "-i", "input", "-c:v", "hevc_vaapi", "-rc_mode", "CQP", "-qp", "23", "-maxrate", "20M", "-bufsize", "40M", "output"]);
+        let candidates = ffmpeg_recording_rate_candidates(vec![original.clone()], 23);
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates[0].windows(2).any(|pair| pair == ["-rc_mode", "VBR"]));
+        assert!(candidates[0].windows(2).any(|pair| pair == ["-b:v", "20M"]));
+        assert!(!candidates[0].iter().any(|s| s == "-qp"));
+        assert_eq!(candidates[0].iter().filter(|s| *s == "-maxrate").count(), 1);
+        assert_eq!(candidates[1], original);
+        assert_eq!(ffmpeg_recording_rate_candidates(vec![original.clone()], 0), vec![original.clone()]);
+        assert_eq!(ffmpeg_recording_rate_candidates(vec![original.clone()], 18), vec![original]);
+    }
+    #[test]
+    fn wf_explicit_software_keeps_codec_and_has_compatibility_fallback() {
+        let command = strings(&["wf-recorder", "-f", "/tmp/clip.mp4", "-c", "libx265"]);
+        let candidates = wf_command_candidates(&command, None, 23);
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates[0].windows(2).any(|pair| pair == ["-p", "maxrate=20000000"]));
+        assert_eq!(candidates[1], command);
+        assert_eq!(wf_command_candidates(&command, None, 0), vec![command]);
+    }
+    #[test]
+    fn wf_nvenc_uses_bounded_quality_with_compatible_and_custom_fallbacks() {
+        let command = strings(&["wf-recorder", "-f", "/tmp/clip.mp4", "-c", "hevc_nvenc"]);
+        let candidates = wf_command_candidates(&command, None, 23);
+        assert_eq!(candidates.len(), 2);
+        for parameter in ["rc=vbr", "cq=23", "maxrate=20000000", "bufsize=40000000"] {
+            assert!(candidates[0].windows(2).any(|pair| pair == ["-p", parameter]));
+        }
+        assert_eq!(candidates[1], command);
+        assert_eq!(wf_command_candidates(&command, None, 0), vec![command.clone()]);
+        let mut custom = command;
+        custom.extend(strings(&["-p", "cq=18"]));
+        assert_eq!(wf_command_candidates(&custom, None, 23), vec![custom]);
     }
     #[test]
     fn monitor_parsing_filters_diagnostics() {

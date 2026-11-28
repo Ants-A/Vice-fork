@@ -1,5 +1,5 @@
 import {applyPlaylistGames} from '../lib/playlistGames';
-import {ListSnapshots} from '../lib/listSnapshots';
+import {ListSnapshots, retainUnchanged} from '../lib/listSnapshots';
 import {PendingDeletes} from '../lib/pendingDeletes';
 import {stopHoverPreview} from '../lib/hoverPreview';
 import {
@@ -230,7 +230,10 @@ function reduceState(state: State, action: Action): State {
     }
 
     case 'setClips':
-      return {...state, clips: action.clips};
+      {
+        const clips = retainUnchanged(state.clips, action.clips);
+        return clips === state.clips ? state : {...state, clips};
+      }
 
     case 'setImages':
       return {...state, images: action.images};
@@ -241,7 +244,7 @@ function reduceState(state: State, action: Action): State {
     case 'libraryReloaded':
       return {
         ...state,
-        clips: action.clips ?? state.clips,
+        clips: action.clips ? retainUnchanged(state.clips, action.clips) : state.clips,
         images: action.images ?? state.images,
         playlists: action.playlists ?? state.playlists,
         playlistsKnown: action.playlists !== null || state.playlistsKnown,
@@ -511,6 +514,7 @@ interface Store {
 }
 
 const StoreContext = createContext<Store | null>(null);
+const StoreActionsContext = createContext<Pick<Store, 'dispatch' | 'notify'> | null>(null);
 
 export function StoreProvider({children}: {children: ReactNode}) {
   const [state, dispatch] = useReducer(reduce, initialState);
@@ -831,7 +835,14 @@ export function StoreProvider({children}: {children: ReactNode}) {
     ],
   );
 
-  return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;
+  const actions = useMemo(() => ({dispatch, notify}), [notify]);
+  return <StoreActionsContext.Provider value={actions}><StoreContext.Provider value={value}>{children}</StoreContext.Provider></StoreActionsContext.Provider>;
+}
+
+export function useStoreActions(): Pick<Store, 'dispatch' | 'notify'> {
+  const actions = useContext(StoreActionsContext);
+  if (!actions) throw new Error('useStoreActions was called outside the provider');
+  return actions;
 }
 
 export function useStore(): Store {

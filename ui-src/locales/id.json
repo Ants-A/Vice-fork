@@ -287,6 +287,7 @@
     "daemonRejectedChange": "Daemon menolak perubahan",
     "play": "Putar",
     "pause": "Jeda",
+    "buffering": "Memuat video…",
     "preparingPreview": "Menyiapkan pratinjau…",
     "openInPlayer": "Buka di pemutar sistem",
     "showInFolder": "Tampilkan dalam folder",

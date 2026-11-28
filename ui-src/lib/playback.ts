@@ -25,9 +25,8 @@ export function playbackUrl(clip: Clip | null | undefined, smaller = false): str
   return format ? `${clip.video_url}${clip.video_url.includes('?') ? '&' : '?'}proxy=${format === 'webm' ? 'webm' : smaller ? 'small' : '1'}` : clip.video_url;
 }
 
-/** Frame-accurate enough for a scrub, and cheap on engines that offer it. */
-export function seekTo(video: HTMLVideoElement | null, seconds: number, precise = false): void {
-  if (!video) return;
+/** Clamp seeks to available data while an unfinished preview is streaming. */
+export function seekTarget(video: HTMLVideoElement, seconds: number): number {
   let target = Math.max(0, Number(seconds) || 0);
   // An unfinished preview has no final seek index. Stay within its available
   // data until the completed cached file can serve arbitrary byte ranges.
@@ -36,6 +35,13 @@ export function seekTo(video: HTMLVideoElement | null, seconds: number, precise 
     if (available.length) target = Math.min(target, Math.max(0, available.end(available.length - 1) - 0.1));
     else target = 0;
   }
+  return target;
+}
+
+/** Frame-accurate enough for a scrub, and cheap on engines that offer it. */
+export function seekTo(video: HTMLVideoElement | null, seconds: number, precise = false): void {
+  if (!video) return;
+  const target = seekTarget(video, seconds);
   try {
     if (!precise && typeof video.fastSeek === 'function') video.fastSeek(target);
     else video.currentTime = target;

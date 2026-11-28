@@ -3,7 +3,16 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {stripTypeScriptTypes} from 'node:module';
 const source = stripTypeScriptTypes(await readFile(new URL('../../ui-src/lib/listSnapshots.ts', import.meta.url), 'utf8'));
-const {ListSnapshots} = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
+const {ListSnapshots, retainUnchanged} = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
+
+test('refresh preserves unchanged clip references while applying edits and order', () => {
+  const previous = [{slug: 'a', duration: 2, tracks: [{name: 'audio'}]}, {slug: 'b', duration: 3}];
+  assert.equal(retainUnchanged(previous, structuredClone(previous)), previous);
+  const refreshed = retainUnchanged(previous, [{slug: 'b', duration: 4}, structuredClone(previous[0])]);
+  assert.equal(refreshed[1], previous[0]);
+  assert.notEqual(refreshed[0], previous[1]);
+  assert.equal(refreshed[0].duration, 4);
+});
 
 test('a clip saved during a refresh survives the older HTTP list', () => {
   const lists = new ListSnapshots();

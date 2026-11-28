@@ -283,6 +283,7 @@
     "daemonRejectedChange": "Le daemon a refusé la modification",
     "play": "Lecture",
     "pause": "Pause",
+    "buffering": "Mise en mémoire tampon de la vidéo…",
     "preparingPreview": "Préparation de l’aperçu…",
     "openInPlayer": "Ouvrir dans le lecteur système",
     "showInFolder": "Afficher dans le dossier",

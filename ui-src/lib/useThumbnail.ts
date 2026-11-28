@@ -1,32 +1,23 @@
-import {useCallback, useEffect, useRef, useState} from 'react';
-import {usePlayback} from '../state/playback';
+import {useCallback, useEffect, useRef, useState, useSyncExternalStore} from 'react';
+import {useThumbnailPause} from '../state/playback';
 import {useThumbnailQuality} from './thumbnailQuality';
 import {ThumbnailRetry} from './thumbnailRetry';
 
 /** Cached images may still load behind a player, but cold/failed thumbnails
  * retry only near the visible gallery and resume promptly after playback. */
 export function useThumbnail(url: string | undefined, enabled = true) {
-  const {thumbnailsPaused} = usePlayback();
+  const pause = useThumbnailPause();
   const width = useThumbnailQuality();
   const containerRef = useRef<HTMLElement>(null);
   const controller = useRef<ThumbnailRetry | null>(null);
   const [visible, setVisible] = useState(false);
-  const [suspended, setSuspended] = useState(thumbnailsPaused);
   const [available, setAvailable] = useState(() => document.visibilityState === 'visible' && navigator.onLine);
   const [image, setImage] = useState({source: url, src: url, failed: false, loaded: false});
-  const blocked = thumbnailsPaused || suspended;
-
-  useEffect(() => {
-    if (thumbnailsPaused) {
-      setSuspended(true);
-      return;
-    }
-    if (!suspended) return;
-    // Leave time for canceled video responses and the server's short playback
-    // cooldown to release before attaching cold gallery requests again.
-    const timer = window.setTimeout(() => setSuspended(false), 250);
-    return () => window.clearTimeout(timer);
-  }, [thumbnailsPaused, suspended]);
+  const loaded = image.source === url && image.loaded;
+  // Already-loaded images need no DOM change when playback starts. A shared
+  // store avoids rerendering every finished card just to pause cold requests.
+  const snapshot = useCallback(() => visible && !loaded && pause.getSnapshot(), [visible, loaded, pause]);
+  const blocked = useSyncExternalStore(pause.subscribe, snapshot, snapshot);
 
   useEffect(() => {
     const update = () => setAvailable(document.visibilityState === 'visible' && navigator.onLine);
@@ -72,9 +63,10 @@ export function useThumbnail(url: string | undefined, enabled = true) {
   }, [url, width, enabled, visible, available, blocked]);
 
   const onError = useCallback(() => {
+    if (pause.getSnapshot()) controller.current?.setReady(false);
     setImage(previous => ({source: url, src: previous.source === url ? previous.src : withWidth(url, width), failed: true, loaded: false}));
     controller.current?.error();
-  }, [url, width]);
+  }, [url, width, pause]);
   const onLoad = useCallback(() => {
     controller.current?.loaded();
     setImage(previous => ({source: url, src: previous.source === url ? previous.src : withWidth(url, width), failed: false, loaded: true}));
@@ -82,7 +74,7 @@ export function useThumbnail(url: string | undefined, enabled = true) {
   const current = image.source === url ? image : {src: withWidth(url, width), failed: false, loaded: false};
   // Removing an unfinished <img> cancels its HTTP request, freeing per-host
   // browser connections for the video. Finished images stay visible/cached.
-  return {containerRef, src: current.loaded || !blocked ? current.src : undefined, loaded: current.loaded, failed: current.failed, onError, onLoad};
+  return {containerRef, src: current.loaded || (visible && !blocked) ? current.src : undefined, loaded: current.loaded, failed: current.failed, onError, onLoad};
 }
 
 function withWidth(url: string | undefined, width: number): string | undefined {

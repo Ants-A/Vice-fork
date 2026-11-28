@@ -1,5 +1,5 @@
 import {useState} from 'react';
-import {useStore} from '../state/store';
+import {useStore, useStoreActions} from '../state/store';
 import {api} from './api';
 import {t} from './i18n';
 import type {Clip, Image} from './types';
@@ -11,7 +11,7 @@ export function useFavorites() {
 }
 
 export function useFavoriteToggle() {
-  const {dispatch, notify} = useStore();
+  const {dispatch, notify} = useStoreActions();
   const [pending, setPending] = useState(false);
   const toggle = async (kind: 'clips' | 'images', slug: string, favorite: boolean) => {
     if (pending) return;

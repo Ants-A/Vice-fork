@@ -11,6 +11,7 @@ import {H264_SUPPORTED} from '../lib/env';
 import {playbackUrl, clipNeedsProxy} from '../lib/playback';
 import {t} from '../lib/i18n';
 import {InlineRename} from './InlineRename';
+import {usePendingTrim} from '../state/playback';
 
 export interface ClipActions {
   onOpen?: (clip: Clip) => void;
@@ -48,6 +49,7 @@ export const ClipCard = memo(function ClipCard({
   draggable?: boolean;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const pending = usePendingTrim(clip.slug);
   const [previewFailed, setPreviewFailed] = useState(false);
   const [hovered, setHovered] = useState(false);
   const [previewReady, setPreviewReady] = useState(false);
@@ -63,7 +65,7 @@ export const ClipCard = memo(function ClipCard({
   };
 
   const broken = clip.unreadable;
-  const canPreview = thumbnail.loaded && H264_SUPPORTED && !clipNeedsProxy(clip) && !broken && !previewFailed && Boolean(clip.thumb_url);
+  const canPreview = !pending && thumbnail.loaded && H264_SUPPORTED && !clipNeedsProxy(clip) && !broken && !previewFailed && Boolean(clip.thumb_url);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -87,7 +89,7 @@ export const ClipCard = memo(function ClipCard({
   const meta = [
     formatCardDate(clip.created_at),
     !broken && clip.width ? `${clip.width}x${clip.height}` : '',
-    clip.size ? formatBytes(clip.size) : '',
+    !pending && clip.size ? formatBytes(clip.size) : '',
     clip.views ? t('card.views', {count: clip.views}) : '',
   ]
     .filter(Boolean)
@@ -96,6 +98,9 @@ export const ClipCard = memo(function ClipCard({
   return (
     <article
       className="clip-card"
+      data-trimming={pending ? true : undefined}
+      inert={Boolean(pending)}
+      onClickCapture={event => {if (pending) {event.preventDefault(); event.stopPropagation();}}}
       ref={thumbnail.containerRef}
       data-broken={broken || undefined}
       draggable={draggable && !renaming}
@@ -123,7 +128,7 @@ export const ClipCard = memo(function ClipCard({
         onPointerEnter={attachPreview}
         onPointerLeave={releasePreview}
         aria-label={t('card.openTitle', {name: clipTitle(clip)})}>
-        {thumbnail.src && !thumbnail.failed ? (
+        {pending?.preview ? <img src={pending.preview} alt="" draggable={false} /> : !pending && thumbnail.src && !thumbnail.failed ? (
           <img
             src={thumbnail.src}
             loading="lazy"
@@ -160,8 +165,8 @@ export const ClipCard = memo(function ClipCard({
           {isNew ? <span className="clip-badge clip-badge-new">{t('common.new')}</span> : null}
         </span>
 
-        {clip.duration && !broken ? (
-          <span className="clip-duration">{formatDuration(Math.round(clip.duration), true)}</span>
+        {(pending?.duration || clip.duration) && !broken ? (
+          <span className="clip-duration">{formatDuration(Math.round(pending?.duration ?? clip.duration ?? 0), true)}</span>
         ) : null}
       </button>
 
@@ -190,7 +195,7 @@ export const ClipCard = memo(function ClipCard({
             className="clip-name"
             title={t('card.renameHint', {name: clipTitle(clip)})}
             onDoubleClick={() => actions.onRename && setRenamingHere(true)}>
-            {clipTitle(clip)}
+            {pending?.name ?? clipTitle(clip)}
           </h3>
         )}
 

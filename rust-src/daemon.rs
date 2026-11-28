@@ -209,7 +209,7 @@ pub async fn run(open_ui: bool) -> Result<()> {
                     }
                     if retarget && !paused && !rec.session_active(){let _=rec.stop().await;if let Err(e)=rec.start().await{*state.recorder_error.write().await=Some(e.to_string());}}
                 }
-                let added=state.rescan().await;if added>0{state.emit(json!({"type":"library_changed","added":added}));let recover=state.clone();tokio::spawn(async move {let _=server::recover_library(recover).await;});}
+                let added=state.rescan_if_idle().await;if added>0{state.emit(json!({"type":"library_changed","added":added}));let recover=state.clone();tokio::spawn(async move {let _=server::recover_library(recover).await;});}
                 let mut status=state.status().await;status["type"]=json!("status");state.emit(status);
             }
         }

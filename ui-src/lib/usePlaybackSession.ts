@@ -19,8 +19,13 @@ export function usePlaybackSession(slug: string | undefined, source: string, ope
     // Session creation is an optional optimisation; a stalled request must not
     // prevent the player from attempting the original URL.
     const fallback = window.setTimeout(() => {
-      if (active) setReady({source, url: source});
-    }, 5000);
+      if (active) {
+        setReady({source, url: source});
+        // A late cache session cannot be adopted without reloading the player.
+        // Release it now so a slow share does not keep an unused session alive.
+        lease.release();
+      }
+    }, 250);
     void lease.source.then(url => {
       window.clearTimeout(fallback);
       if (active) setReady(previous => previous?.source === source ? previous : {source, url});

@@ -1,4 +1,13 @@
 /** Reconcile an HTTP list with live changes that arrived while it was loading. */
+export function retainUnchanged<T extends {slug: string}>(previous: T[], incoming: T[]): T[] {
+  const bySlug = new Map(previous.map(item => [item.slug, item]));
+  const next = incoming.map(item => {
+    const old = bySlug.get(item.slug);
+    return old && JSON.stringify(old) === JSON.stringify(item) ? old : item;
+  });
+  return next.length === previous.length && next.every((item, index) => item === previous[index]) ? previous : next;
+}
+
 export class ListSnapshots<T extends {slug: string}> {
   private revision = 0;
   private request = 0;

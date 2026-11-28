@@ -267,6 +267,7 @@
     "daemonRejectedChange": "O daemon rejeitou a alteração",
     "play": "Reproduzir",
     "pause": "Pausar",
+    "buffering": "Carregando vídeo…",
     "preparingPreview": "Preparando prévia…",
     "openInPlayer": "Abrir no reprodutor do sistema",
     "showInFolder": "Mostrar na pasta",

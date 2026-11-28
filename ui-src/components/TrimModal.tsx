@@ -9,7 +9,7 @@ import {formatDuration} from '../lib/format';
 import {
   playQuietly,
   playbackUrl,
-  seekTo,
+  seekTarget,
   timecode,
   useVideoFailure,
   videoFailureMessage,
@@ -21,6 +21,19 @@ import {t} from '../lib/i18n';
 
 /** The shortest selection a handle can leave behind. */
 const MIN_SELECTION = 0.5;
+
+function captureFrame(video: HTMLVideoElement): string | null {
+  if (!video.videoWidth || !video.videoHeight || video.readyState < 2) return null;
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = 320;
+    canvas.height = Math.max(1, Math.round(320 * video.videoHeight / video.videoWidth));
+    const context = canvas.getContext('2d');
+    if (!context) return null;
+    context.drawImage(video, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/jpeg', 0.8);
+  } catch { return null; }
+}
 
 /**
  * Trim a clip down to a selection.
@@ -49,7 +62,7 @@ export function TrimModal({
   onRename: (clip: Clip, name: string) => void;
   onReveal: (clip: Clip) => void;
   onOpenExternally: (clip: Clip) => void;
-  onReplace: (clip: Clip, start: number, end: number, name: string | null) => void;
+  onReplace: (clip: Clip, start: number, end: number, name: string | null, preview: string | null) => void;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const timelineRef = useRef<HTMLDivElement>(null);
@@ -57,6 +70,9 @@ export function TrimModal({
   const [selection, setSelection] = useState({start: 0, end: 0});
   const [playhead, setPlayhead] = useState(0);
   const pendingSeek = useRef<number | null>(null);
+  const queuedSeek = useRef<number | null>(null);
+  const stopDrag = useRef<(() => void) | null>(null);
+  const startFrame = useRef<{at: number; image: string} | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const source = usePlaybackSession(clip?.slug, playbackUrl(clip), clip !== null);
   const buffer = useVideoBuffer(videoRef, clip !== null, source, clip?.duration ?? 0);
@@ -80,6 +96,13 @@ export function TrimModal({
   const [confirmReplace, setConfirmReplace] = useState(false);
   const failed = useVideoFailure(videoRef, clip !== null);
 
+  // A dialog may close or switch clips before the pointer is released.
+  // Remove its window listeners so that an old drag cannot seek a new clip.
+  useEffect(() => () => {
+    stopDrag.current?.();
+    stopDrag.current = null;
+  }, [clip?.slug]);
+
   // Preview state is read inside a media event handler, so it needs a ref as
   // well: the listener would otherwise close over whatever it was at mount.
   const previewingRef = useRef(false);
@@ -87,7 +110,23 @@ export function TrimModal({
   const selectionRef = useRef(selection);
   selectionRef.current = selection;
 
+  const requestSeek = (video: HTMLVideoElement, target: number) => {
+    setPlayhead(target);
+    if (!video.seeking && Math.abs(video.currentTime - target) < 0.001) {
+      pendingSeek.current = null;
+      queuedSeek.current = null;
+      return;
+    }
+    pendingSeek.current = target;
+    if (video.seeking) queuedSeek.current = target;
+    else {
+      queuedSeek.current = null;
+      video.currentTime = target;
+    }
+  };
+
   const close = () => {
+    if (saving) return;
     if (clip && pendingName && pendingName !== clipTitle(clip)) onRename(clip, pendingName);
     setPendingName(null);
     onClose();
@@ -102,6 +141,9 @@ export function TrimModal({
     setSelection({start: 0, end: clip.duration ?? 0});
     setPlayhead(0);
     pendingSeek.current = null;
+    queuedSeek.current = null;
+    startFrame.current = null;
+    setDragging(null);
     setPreviewing(false);
     setSaving(false);
     setSaveProgress(null);
@@ -133,8 +175,8 @@ export function TrimModal({
         video.pause();
       }
       const {start, end} = selectionRef.current;
-      const seconds = Math.max(start, Math.min(end, video.currentTime + (event.key === 'ArrowLeft' ? -5 : 5)));
-      seekTo(video, seconds, true);
+      const seconds = Math.max(start, Math.min(end, (pendingSeek.current ?? video.currentTime) + (event.key === 'ArrowLeft' ? -5 : 5)));
+      requestSeek(video, seekTarget(video, seconds));
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
@@ -157,7 +199,7 @@ export function TrimModal({
     }
     setPreviewing(true);
     previewingRef.current = true;
-    video.currentTime = selection.start;
+    requestSeek(video, selection.start);
     playQuietly(video);
   };
 
@@ -165,6 +207,7 @@ export function TrimModal({
     const video = videoRef.current;
     if (!video) return;
     if (pendingSeek.current === null) setPlayhead(video.currentTime);
+    if (video.seeking || pendingSeek.current !== null) return;
     if (!total) return;
     const {start, end} = selectionRef.current;
     if (!previewingRef.current) {
@@ -186,6 +229,7 @@ export function TrimModal({
 
   const beginDrag = (handle: 'start' | 'end') => (event: React.PointerEvent) => {
     if (event.button !== 0 || !total) return;
+    stopDrag.current?.();
     event.preventDefault();
     setDragging(handle);
     if (previewingRef.current) stopPreview();
@@ -203,24 +247,25 @@ export function TrimModal({
       selectionRef.current = next;
       setSelection(next);
       const target = handle === 'start' ? next.start : next.end;
-      pendingSeek.current = target;
-      setPlayhead(target);
-      video.currentTime = target;
+      requestSeek(video, target);
     };
 
     const move = (e: PointerEvent) => apply(e.clientX);
-    const up = () => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', move, true);
       window.removeEventListener('pointerup', up, true);
       window.removeEventListener('pointercancel', up, true);
+      if (stopDrag.current === cleanup) stopDrag.current = null;
+    };
+    const up = () => {
+      cleanup();
       setDragging(null);
     };
+    stopDrag.current = cleanup;
     const video = videoRef.current;
     if (video) {
       const target = selectionRef.current[handle];
-      pendingSeek.current = target;
-      setPlayhead(target);
-      video.currentTime = target;
+      requestSeek(video, target);
     }
     window.addEventListener('pointermove', move, true);
     window.addEventListener('pointerup', up, true);
@@ -230,7 +275,29 @@ export function TrimModal({
   const save = async (copy: boolean) => {
     if (previewing) stopPreview();
     if (!copy) {
-      onReplace(clip, selection.start, selection.end, pendingName);
+      setSaving(true);
+      const video = videoRef.current;
+      let preview = startFrame.current && Math.abs(startFrame.current.at - selection.start) < 0.01
+        ? startFrame.current.image : null;
+      if (!preview && video) {
+        try {
+          const deadline = Date.now() + 1500;
+          while ((video.seeking || queuedSeek.current !== null) && Date.now() < deadline) {
+            await new Promise(resolve => window.setTimeout(resolve, 50));
+          }
+          if (video.seeking || queuedSeek.current !== null || video.readyState < 2) throw new Error('Preview seek timed out');
+          if (Math.abs(video.currentTime - selection.start) > 0.05) {
+            const seeked = await new Promise<boolean>(resolve => {
+              const timeout = window.setTimeout(() => resolve(false), 1500);
+              video.addEventListener('seeked', () => {window.clearTimeout(timeout); resolve(true);}, {once: true});
+              video.currentTime = selection.start;
+            });
+            if (!seeked) throw new Error('Preview seek timed out');
+          }
+          preview = captureFrame(video);
+        } catch { /* Show an empty placeholder if a frame cannot be captured. */ }
+      }
+      onReplace(clip, selection.start, selection.end, pendingName, preview);
       setPendingName(null);
       return;
     }
@@ -298,7 +365,7 @@ export function TrimModal({
               </span>
             )}
           </h2>
-          <button type="button" className="modal-close" onClick={close} aria-label={t('common.close')}>
+          <button type="button" className="modal-close" onClick={close} disabled={saving} aria-label={t('common.close')}>
             <IconClose size={15} />
           </button>
         </div>
@@ -321,25 +388,45 @@ export function TrimModal({
               }}
               onTimeUpdate={onTimeUpdate}
               onSeeked={e => {
+                if (queuedSeek.current !== null) {
+                  const {start, end} = selectionRef.current;
+                  const target = Math.max(start, Math.min(end, queuedSeek.current));
+                  queuedSeek.current = null;
+                  if (Math.abs(e.currentTarget.currentTime - target) > 0.001) {
+                    e.currentTarget.currentTime = target;
+                    return;
+                  }
+                }
+                const bounds = selectionRef.current;
+                if (bounds.end > bounds.start && (e.currentTarget.currentTime < bounds.start - 0.02 || e.currentTarget.currentTime > bounds.end + 0.02)) {
+                  requestSeek(e.currentTarget, Math.max(bounds.start, Math.min(bounds.end, e.currentTarget.currentTime)));
+                  return;
+                }
                 pendingSeek.current = null;
                 setPlayhead(e.currentTarget.currentTime);
+                const start = selectionRef.current.start;
+                if (Math.abs(e.currentTarget.currentTime - start) < 0.1) {
+                  const image = captureFrame(e.currentTarget);
+                  if (image) startFrame.current = {at: start, image};
+                }
               }}
               onSeeking={e => {
                 const video = e.currentTarget;
+                if (pendingSeek.current !== null) return;
                 const {start, end} = selectionRef.current;
                 if (end > start && (video.currentTime < start - 0.02 || video.currentTime > end + 0.02)) {
-                  video.currentTime = Math.max(start, Math.min(end, video.currentTime));
+                  requestSeek(video, Math.max(start, Math.min(end, video.currentTime)));
                 }
               }}
               onPlay={e => {
                 const video = e.currentTarget;
                 const {start, end} = selectionRef.current;
-                if (end > start && (video.currentTime < start || video.currentTime >= end - 0.05)) video.currentTime = start;
+                if (end > start && (video.currentTime < start || video.currentTime >= end - 0.05)) requestSeek(video, start);
               }}
               onEnded={() => {
                 const video = videoRef.current;
                 if (!previewingRef.current || !video) return;
-                video.currentTime = selectionRef.current.start;
+                requestSeek(video, selectionRef.current.start);
                 playQuietly(video);
               }}
             />
@@ -381,9 +468,7 @@ export function TrimModal({
             const {start, end} = selectionRef.current;
             const at = ((event.clientX - rect.left) / rect.width) * total;
             const target = Math.max(start, Math.min(end, at));
-            pendingSeek.current = target;
-            setPlayhead(target);
-            video.currentTime = target;
+            requestSeek(video, target);
           }}>
             <div className="trim-track">
               {total > 0 ? buffer.ranges.map((range, index) => (

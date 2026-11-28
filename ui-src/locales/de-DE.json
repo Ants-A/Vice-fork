@@ -283,6 +283,7 @@
     "daemonRejectedChange": "Der Daemon hat die Änderung abgelehnt",
     "play": "Abspielen",
     "pause": "Pause",
+    "buffering": "Video wird gepuffert…",
     "preparingPreview": "Vorschau wird vorbereitet…",
     "openInPlayer": "Im System-Player öffnen",
     "showInFolder": "Im Ordner anzeigen",

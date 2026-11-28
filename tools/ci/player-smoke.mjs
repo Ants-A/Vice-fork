@@ -100,9 +100,14 @@ async function stop(child) {
 }
 try {
   for (const name of ['run', 'clips', 'images', 'bin', 'tmp']) await fs.mkdir(path.join(root, name));
-  const fixture = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', `testsrc2=size=${original ? '1280x720:rate=60' : '320x180:rate=15'}`, '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '8', '-c:v', 'libx264', '-preset', 'ultrafast', ...(original ? ['-b:v', '45M', '-minrate', '45M', '-maxrate', '45M', '-bufsize', '90M', '-x264-params', 'nal-hrd=cbr:force-cfr=1'] : []), '-threads', '1', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart', '-y', path.join(root, 'clips/smoke.mp4')], {encoding: 'utf8'});
+  const supplied = process.env.VICE_SMOKE_MEDIA;
+  const fixtureArgs = supplied && process.env.VICE_SMOKE_REMOTE_SOURCE === '1'
+    ? ['-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=15', '-t', '8', '-c:v', 'libx265', '-x265-params', 'pools=none:frame-threads=1:log-level=error', '-threads', '1', '-pix_fmt', 'yuv420p', '-movflags', '+faststart']
+    : supplied ? ['-i', supplied, '-t', '8', '-map', '0:v:0', '-c', 'copy', '-movflags', '+faststart']
+    : ['-f', 'lavfi', '-i', `testsrc2=size=${original ? '1280x720:rate=60' : '320x180:rate=15'}`, '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '8', '-c:v', 'libx264', '-preset', 'ultrafast', ...(original ? ['-b:v', '45M', '-minrate', '45M', '-maxrate', '45M', '-bufsize', '90M', '-x264-params', 'nal-hrd=cbr:force-cfr=1'] : []), '-threads', '1', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart'];
+  const fixture = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', ...fixtureArgs, '-y', path.join(root, 'clips/smoke.mp4')], {encoding: 'utf8'});
   assert.equal(fixture.status, 0, fixture.stderr);
-  if (autoPreview) {
+  if (autoPreview && !supplied && process.env.VICE_SMOKE_NO_PADDING !== '1') {
     const file = await fs.open(path.join(root, 'clips/smoke.mp4'), 'r+');
     await file.truncate(70 * 1024 * 1024);
     await file.close();
@@ -130,7 +135,8 @@ esac
 `, {mode: 0o755});
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
-  const config = `[recording]\nbackend="gsr"\ngsr_source="native"\ncapture_audio=false\n[output]\ndirectory=${JSON.stringify(path.join(root, 'clips'))}\nimage_directory=${JSON.stringify(path.join(root, 'images'))}\nauto_playlist_by_game=false\n[sharing]\nenabled=false\ncloudflare_tunnel=false\nport=${port}\n[discord]\nenabled=false\n[updates]\ncheck_on_start=false\n[hotkeys]\nclip=""\n[notifications]\nsound_volume=0.0\n`;
+  const realLibrary = process.env.VICE_SMOKE_REAL_LIBRARY;
+  const config = `[recording]\nbackend="gsr"\ngsr_source="native"\ncapture_audio=false\n[output]\ndirectory=${JSON.stringify(realLibrary || path.join(root, 'clips'))}\nimage_directory=${JSON.stringify(path.join(root, 'images'))}\nauto_playlist_by_game=false\ntag_clips_with_game=false\n[sharing]\nenabled=false\ncloudflare_tunnel=false\nport=${port}\n[discord]\nenabled=false\n[updates]\ncheck_on_start=false\n[hotkeys]\nclip=""\n[notifications]\nsound_volume=0.0\n${process.env.VICE_SMOKE_THUMBNAILS === '1' ? '[ui]\nthumbnail_quality="medium"\n' : ''}`;
   await fs.writeFile(path.join(root, 'config.toml'), config);
   if (process.env.VICE_SMOKE_LIVE_TAGS === '1') {
     await fs.mkdir(path.join(root,'data'), {recursive:true});
@@ -146,13 +152,34 @@ esac
   await until(async () => {
     if (daemon.exitCode !== null) throw new Error(`daemon exited ${daemon.exitCode}: ${daemonLog}`);
     const response = await fetch(`${base}/api/status`); return response.ok && (await response.json()).ready;
-  }, 'isolated daemon did not become ready');
+  }, 'isolated daemon did not become ready', realLibrary ? 120000 : 30000);
+  if (realLibrary) {
+    assert(process.env.VICE_NATIVE_TARGET, 'real library test requires VICE_NATIVE_TARGET');
+    const clips = (await (await fetch(`${base}/api/clips`)).json()).clips;
+    assert(clips.some(clip => clip.name.replace(/\.[^.]+$/, '') === process.env.VICE_NATIVE_TARGET), 'target clip missing from isolated index');
+    const native = spawnSync('/usr/bin/python3', [path.join(repo, 'tools/ci/native-library-smoke.py'), base], {
+      encoding:'utf8', timeout:60000, env:{...process.env, GDK_BACKEND:'x11'},
+    });
+    assert.equal(native.status, 0, `native WebKit test failed: ${native.stdout}\n${native.stderr}`);
+    console.log(JSON.stringify({ok:true, libraryCount:clips.length, nativePlayback:JSON.parse(native.stdout.trim())}, null, 2));
+  } else {
   await until(async () => {
     const response = await fetch(`${base}/api/clips/smoke`); const clip = await response.json();
-    return clip.duration > 7 && clip.vcodec === 'h264';
+    return clip.duration > 7 && clip.vcodec === (supplied ? 'hevc' : 'h264');
   }, 'generated clip metadata did not become available');
+  if (process.env.VICE_SMOKE_NATIVE_ONLY === '1') {
+    await Promise.all(Array.from({length: 200}, (_, i) => fs.link(path.join(root, 'clips/smoke.mp4'), path.join(root, `clips/gallery-${i}.mp4`))));
+    assert((await fetch(`${base}/api/library/rescan`, {method:'POST'})).ok);
+    assert((await fetch(`${base}/api/trigger`, {method:'POST'})).ok);
+    await until(async () => (await (await fetch(`${base}/api/clips`)).json()).clips.some(c=>c.name === 'Vice_Clip_1.mp4' && c.duration > 7), 'new clip not published', 60000);
+    const native = spawnSync('/usr/bin/python3', [path.join(repo, 'tools/ci/native-library-smoke.py'), base], {
+      encoding: 'utf8', timeout: process.env.VICE_NATIVE_TRIM === '1' ? 70000 : process.env.VICE_NATIVE_WAIT === '1' ? 90000 : 45000, env: {...process.env, GDK_BACKEND:'x11', VICE_NATIVE_FIXTURE:path.join(root, 'clips/smoke.mp4'), XDG_DATA_HOME:path.join(root, 'native-data'), XDG_CACHE_HOME:path.join(root, 'native-cache'), PULSE_SERVER:'unix:/nonexistent/vice-test-muted'},
+    });
+    assert.equal(native.status, 0, `native WebKit test failed: ${native.stdout}\n${native.stderr}`);
+    console.log(JSON.stringify({ok:true, nativePlayback:JSON.parse(native.stdout.trim())}, null, 2));
+  } else {
   const browserPort = await freePort();
-  browser = spawn(browserBinary, ['--headless', '--disable-gpu', '--disable-background-networking', '--disable-component-update', '--no-first-run', '--no-default-browser-check', ...(process.env.VICE_SMOKE_EXTENSIONS === '1' ? [] : ['--disable-extensions', '--disable-component-extensions-with-background-pages']), '--autoplay-policy=no-user-gesture-required', `--remote-debugging-port=${browserPort}`, `--user-data-dir=${path.join(root, 'browser')}`, 'about:blank'], {detached: true, stdio: ['ignore', 'pipe', 'pipe']});
+  browser = spawn(browserBinary, ['--headless', '--mute-audio', '--disable-gpu', '--disable-background-networking', '--disable-component-update', '--no-first-run', '--no-default-browser-check', ...(process.env.VICE_SMOKE_EXTENSIONS === '1' ? [] : ['--disable-extensions', '--disable-component-extensions-with-background-pages']), '--autoplay-policy=no-user-gesture-required', `--remote-debugging-port=${browserPort}`, `--user-data-dir=${path.join(root, 'browser')}`, 'about:blank'], {detached: true, stdio: ['ignore', 'pipe', 'pipe']});
   browser.stdout.on('data', data => { browserLog += data; }); browser.stderr.on('data', data => { browserLog += data; });
   await until(async () => (await fetch(`http://127.0.0.1:${browserPort}/json/version`)).ok, 'headless browser did not start');
   const target = await (await fetch(`http://127.0.0.1:${browserPort}/json/new?about:blank`, {method: 'PUT'})).json();
@@ -192,8 +219,18 @@ esac
   if (process.env.VICE_SMOKE_THUMBNAILS === '1') fetchPatterns.push({urlPattern: `${base}/t/*`, requestStage: 'Request'});
   if (process.env.VICE_SMOKE_DELETE === '1') fetchPatterns.push({urlPattern: `${base}/api/clips/*`, requestStage: 'Request'});
   if (process.env.VICE_SMOKE_SESSION_DELAY === '1') fetchPatterns.push({urlPattern: `${base}/api/clips/*/playback-session`, requestStage: 'Request'});
+  if (process.env.VICE_SMOKE_NO_SESSION === '1') fetchPatterns.push({urlPattern: `${base}/api/clips/*/playback-session`, requestStage: 'Request'});
+  if (process.env.VICE_SMOKE_MEDIA_DELAY === '1') fetchPatterns.push({urlPattern: `${base}/v/*`, requestStage: 'Request'});
   await cdp.send('Fetch.enable', {patterns: fetchPatterns});
   cdp.on('Fetch.requestPaused', ({requestId, request}) => {
+    if (process.env.VICE_SMOKE_MEDIA_DELAY === '1' && request.url.startsWith(`${base}/v/`)) {
+      void delay(2500).then(() => cdp.send('Fetch.continueRequest', {requestId})).catch(() => {});
+      return;
+    }
+    if (process.env.VICE_SMOKE_NO_SESSION === '1' && request.url.endsWith('/playback-session')) {
+      void cdp.send('Fetch.fulfillRequest', {requestId, responseCode:503, body:''}).catch(() => {});
+      return;
+    }
     if (failMedia && request.url.includes('/v/')) {
       void cdp.send('Fetch.failRequest', {requestId, errorReason: 'Failed'}).catch(() => {});
       return;
@@ -218,7 +255,7 @@ esac
   await until(() => cdp.evaluate(`Boolean(document.querySelector('.clip-card .clip-duration')?.textContent && !document.querySelector('.tutorial'))`), 'clip card and duration did not render');
   if (forceWebm) assert.equal(await cdp.evaluate(`document.createElement('video').canPlayType('video/mp4; codecs="avc1.640028"')`), '');
   assert.notEqual(await cdp.evaluate(`document.createElement('video').canPlayType('video/webm; codecs="vp8, opus"')`), '');
-  if (original) {
+  if (original && process.env.VICE_SMOKE_NO_THROTTLE !== '1') {
     // A large file over a link with latency must stay original and avoid any
     // conversion work. This catches the previous automatic 720p regression.
     await cdp.send('Network.emulateNetworkConditions', {offline: false, latency: 60, downloadThroughput: 12_500_000, uploadThroughput: 12_500_000});
@@ -236,6 +273,10 @@ esac
   viewerOpened=true;
   const openedAt = Date.now();
   await cdp.evaluate(`document.querySelector('.clip-card .clip-thumb').click()`);
+  if (process.env.VICE_SMOKE_MEDIA_DELAY === '1') {
+    await until(() => cdp.evaluate(`document.querySelector('.viewer-timebadge')?.textContent.includes('Buffering video')`), 'slow playback did not show its loading status', 2500);
+    assert(await cdp.evaluate(`!document.querySelector('.viewer-head .modal-close').disabled`), 'loading must leave the close control usable');
+  }
   if (failMedia) {
     await until(() => cdp.evaluate(`Boolean(document.querySelector('.viewer-stage .video-overlay'))`), 'failed video did not show an error', 15000);
     await cdp.evaluate(`document.querySelector('.viewer-head .modal-close').click()`);
@@ -251,6 +292,9 @@ esac
   assert.equal(await cdp.evaluate(`document.querySelectorAll('.video-buffering').length`), 0, 'buffering overlay must be absent');
   await until(() => cdp.evaluate(`(()=>{const v=document.querySelector('.viewer-video');return Boolean(v&&${original ? "!v.currentSrc.includes('proxy=')" : "v.currentSrc.includes('proxy=" + previewQuery + "')"}&&v.videoWidth>0&&v.currentTime>0&&!v.paused&&!v.error);})()`), 'WebM fallback never reached active video playback', 60000);
   const firstFrameMs = Date.now() - openedAt;
+  if (process.env.VICE_SMOKE_MEDIA_DELAY === '1') {
+    await until(() => cdp.evaluate(`!document.querySelector('.viewer-timebadge')?.textContent.includes('Buffering video')`), 'loading status did not clear once playback started');
+  }
   const stage = await cdp.evaluate(`(()=>{const r=document.querySelector('.viewer-stage').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);
   await cdp.send('Input.dispatchMouseEvent', {type: 'mouseMoved', ...stage});
   await delay(400);
@@ -260,7 +304,7 @@ esac
   await cdp.evaluate(`document.querySelector('.viewer-video').play()`);
 
   if (original) {
-    assert(firstFrameMs < 3000, `original playback took ${firstFrameMs} ms`);
+    assert(firstFrameMs < (process.env.VICE_SMOKE_MEDIA_DELAY === '1' ? 15000 : 3000), `original playback took ${firstFrameMs} ms`);
     assert(!requests.some(url => /[?&]proxy=/.test(url)), 'original playback must not start a conversion');
   }
   if (original) {
@@ -296,8 +340,24 @@ esac
   assert.equal(diagnostics.length, 0, JSON.stringify(diagnostics));
   await cdp.evaluate(`Array.from(document.querySelectorAll('.viewer-foot-btns button')).find(b=>b.textContent==='Trim').click()`);
   await until(() => cdp.evaluate(`document.querySelector('.trim-video')?.readyState >= 2`), 'trim video did not load');
+  if (process.env.VICE_SMOKE_FRAME_FALLBACK === '1') {
+    await cdp.evaluate(`window.__viceSmoke.canvasToDataURL=HTMLCanvasElement.prototype.toDataURL;HTMLCanvasElement.prototype.toDataURL=function(){throw new Error('simulated unavailable canvas')}`);
+  }
   await cdp.evaluate(`(()=>{const v=document.querySelector('.trim-video');window.__viceSmoke.seekEvents=[];for(const name of ['seeking','seeked','waiting','canplay','timeupdate'])v.addEventListener(name,()=>{window.__viceSmoke.seekEvents.push({name,time:v.currentTime,seeking:v.seeking,ready:v.readyState});if(window.__viceSmoke.seekEvents.length>40)window.__viceSmoke.seekEvents.shift()});})()`);
   if (process.env.VICE_SMOKE_QUEUE_ONLY !== '1') {
+  const unfinishedSeek = await cdp.evaluate(`(()=>{
+    const v=document.querySelector('.trim-video');let requested=null;
+    Object.defineProperties(v,{currentSrc:{configurable:true,get:()=>'/v/clip?proxy=webm'},duration:{configurable:true,get:()=>Infinity},seekable:{configurable:true,get:()=>({length:1,end:()=>3})},currentTime:{configurable:true,get:()=>0,set:value=>{requested=value}}});
+    document.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));
+    for(const key of ['currentSrc','duration','seekable','currentTime']) delete v[key];
+    v.dispatchEvent(new Event('seeked'));
+    return requested;
+  })()`);
+  assert(Math.abs(unfinishedSeek-2.9)<0.001, `unfinished preview seek escaped the buffered range: ${unfinishedSeek}`);
+  await cdp.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));document.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));`);
+  await until(() => cdp.evaluate(`(()=>{const v=document.querySelector('.trim-video');return !v.seeking&&v.currentTime>7.8})()`), 'rapid trim arrow seeks did not accumulate');
+  await cdp.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true}));document.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true}));`);
+  await until(() => cdp.evaluate(`(()=>{const v=document.querySelector('.trim-video');return !v.seeking&&v.currentTime<0.1})()`), 'rapid reverse trim seeks did not accumulate');
   const dragTrim = async (index, fraction) => {
     const points = await cdp.evaluate(`(()=>{const track=document.querySelector('.trim-timeline').getBoundingClientRect();const handle=document.querySelectorAll('.trim-handle')[${index}].getBoundingClientRect();return {from:{x:handle.x+handle.width/2,y:handle.y+handle.height/2},to:{x:track.x+track.width*${fraction},y:handle.y+handle.height/2}}})()`);
     await cdp.send('Input.dispatchMouseEvent', {type:'mouseMoved', ...points.from});
@@ -307,8 +367,10 @@ esac
   };
   await dragTrim(0, 0.25);
   await until(() => cdp.evaluate(`Math.abs(document.querySelector('.trim-video').currentTime-2)<0.3`), 'start handle did not seek');
+  if (process.env.VICE_SMOKE_SERIAL_SEEKS === '1') await until(() => cdp.evaluate(`!document.querySelector('.trim-video').seeking`), 'start seek did not settle');
   await dragTrim(1, 0.75);
   await until(() => cdp.evaluate(`Math.abs(document.querySelector('.trim-video').currentTime-6)<0.3`), 'end handle did not seek');
+  if (process.env.VICE_SMOKE_SERIAL_SEEKS === '1') await until(() => cdp.evaluate(`!document.querySelector('.trim-video').seeking`), 'end seek did not settle');
   await cdp.evaluate(`(()=>{const h=document.querySelectorAll('.trim-handle')[0];const r=h.getBoundingClientRect();h.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,button:0,clientX:r.x+r.width/2,clientY:r.y+r.height/2}));window.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,button:0}));})()`);
   await until(() => cdp.evaluate(`Math.abs(document.querySelector('.trim-video').currentTime-2)<0.3`), 'clicking the start handle did not seek');
   const clickTimeline = async fraction => {
@@ -371,11 +433,22 @@ esac
   }
   // Hold the replacement request open and feed a real socket listener a
   // progress message. The rest of the interface must remain interactive.
+  if (process.env.VICE_SMOKE_RENAME_PENDING === '1') {
+    await cdp.evaluate(`document.querySelector('.trim-head-name').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}))`);
+    await until(() => cdp.evaluate(`Boolean(document.querySelector('.trim-rename'))`), 'trim rename input did not appear');
+    await cdp.evaluate(`(()=>{const input=document.querySelector('.trim-rename');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'renamed fixture');input.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+    await cdp.evaluate(`document.querySelector('.trim-rename').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}))`);
+    await until(() => cdp.evaluate(`document.querySelector('.trim-head-name')?.textContent==='renamed fixture'`), 'trim name did not update');
+  }
   await cdp.evaluate(`(()=>{
     const originalFetch=window.fetch;
     window.__viceSmoke.trimRequests=[];
     window.fetch=(url,init)=>String(url).endsWith('/trim')
       ? new Promise(resolve=>{window.__viceSmoke.trimRequests.push({id:JSON.parse(init.body).job_id,finish:()=>resolve(new Response(JSON.stringify({slug:'smoke'}),{status:200,headers:{'Content-Type':'application/json'}}))});})
+      : ${process.env.VICE_SMOKE_RENAME_PENDING === '1' ? `String(url).endsWith('/rename')
+      ? new Promise(resolve=>{window.__viceSmoke.finishRename=()=>resolve(new Response(JSON.stringify({slug:'smoke',name:'renamed fixture.mp4'}),{status:200,headers:{'Content-Type':'application/json'}}));})
+      : String(url).endsWith('/api/clips') && window.__viceSmoke.holdRefresh
+      ? new Promise(resolve=>{(window.__viceSmoke.refreshRequests??=[]).push(()=>originalFetch(url,init).then(resolve));})` : 'false ? null'}
       : originalFetch(url,init);
     window.__viceSmoke.restoreFetch=()=>{window.fetch=originalFetch;};
     Array.from(document.querySelectorAll('.trim-modal button')).find(b=>b.textContent==='Replace original').click();
@@ -383,23 +456,44 @@ esac
   await until(() => cdp.evaluate(`Boolean(Array.from(document.querySelectorAll('.trim-modal button')).find(b=>b.textContent==='Replace'))`), 'replace confirmation did not appear');
   await cdp.evaluate(`Array.from(document.querySelectorAll('.trim-modal button')).find(b=>b.textContent==='Replace').click()`);
   await until(() => cdp.evaluate(`!document.querySelector('.trim-modal') && !!document.querySelector('.trim-job')`), 'replacement did not open background progress');
+  await cdp.evaluate(`Array.from(document.querySelectorAll('.nav-item')).find(b=>b.textContent.toLowerCase().includes('all clips')).click()`);
+  await until(() => cdp.evaluate(`Boolean(document.querySelector('.screen-keepalive:not([hidden]) .clip-card[data-trimming]'))`), 'pending replacement did not appear in All Clips');
   await cdp.evaluate(`window.__viceSmoke.socket.onmessage({data:JSON.stringify({type:'trim_progress',slug:'smoke',job_id:window.__viceSmoke.trimRequests[0].id,phase:'encoding',encoder:'h264_nvenc',progress:0.42})})`);
   await until(() => cdp.evaluate(`document.querySelector('.trim-job')?.textContent.includes('42%') && document.querySelector('.trim-job')?.textContent.includes('h264_nvenc') && document.querySelector('.trim-job progress')?.value===0.42`), 'background trim progress and encoder did not update');
   const progressStyle = await cdp.evaluate(`(()=>{const p=document.querySelector('.trim-job progress');const s=getComputedStyle(p);return {height:p.getBoundingClientRect().height,radius:parseFloat(s.borderRadius)};})()`);
   assert.equal(progressStyle.height, 8, 'trim progress bar must use the themed height');
   assert(progressStyle.radius >= 4, `trim progress bar must be rounded: ${JSON.stringify(progressStyle)}`);
-  await cdp.evaluate(`document.querySelector('.clip-card .clip-thumb').click()`);
-  await until(() => cdp.evaluate(`document.querySelector('.viewer-video')?.readyState >= 2`), 'viewer did not open while trimming');
-  await cdp.evaluate(`Array.from(document.querySelectorAll('.viewer-foot-btns button')).find(b=>b.textContent==='Trim').click()`);
-  await until(() => cdp.evaluate(`document.querySelector('.trim-video')?.readyState >= 2`), 'second trim did not open');
-  await cdp.evaluate(`Array.from(document.querySelectorAll('.trim-modal button')).find(b=>b.textContent==='Replace original').click()`);
-  await until(() => cdp.evaluate(`Boolean(Array.from(document.querySelectorAll('.trim-modal button')).find(b=>b.textContent==='Replace'))`), 'second replace confirmation did not appear');
-  await cdp.evaluate(`Array.from(document.querySelectorAll('.trim-modal button')).find(b=>b.textContent==='Replace').click()`);
-  await until(() => cdp.evaluate(`document.querySelectorAll('.trim-job').length===2 && window.__viceSmoke.trimRequests.length===2`), 'second trim was not queued');
-  assert(await cdp.evaluate(`Array.from(document.querySelectorAll('.trim-job')).some(j=>j.textContent.includes('Queued')) && Array.from(document.querySelectorAll('.trim-job')).some(j=>j.textContent.includes('42%'))`), 'jobs for the same clip must have independent progress');
+  const pending = await cdp.evaluate(`(()=>{const card=document.querySelector('.screen-keepalive:not([hidden]) .clip-card[data-trimming]');return {inert:card.inert,dimmed:parseFloat(getComputedStyle(card).opacity)<1,duration:card.querySelector('.clip-duration')?.textContent,preview:card.querySelector('.clip-thumb img')?.src};})()`);
+  assert(pending.inert && pending.dimmed, `pending replacement must be dimmed and disabled: ${JSON.stringify(pending)}`);
+  assert.equal(pending.duration, process.env.VICE_SMOKE_QUEUE_ONLY === '1' ? '8s' : '4s', 'pending card must show the selected duration');
+  if (process.env.VICE_SMOKE_FRAME_FALLBACK === '1') {
+    assert(pending.preview?.includes('/tf/'), 'pending card must request the selected frame from the server');
+    await until(() => cdp.evaluate(`(()=>{const image=document.querySelector('.screen-keepalive:not([hidden]) .clip-card[data-trimming] .clip-thumb img');return image?.complete&&image.naturalWidth>0})()`), 'server fallback did not render the selected frame');
+    await cdp.evaluate(`HTMLCanvasElement.prototype.toDataURL=window.__viceSmoke.canvasToDataURL`);
+  } else assert(pending.preview?.startsWith('data:image/jpeg'), 'pending card must show a captured selected frame');
+  await until(() => cdp.evaluate(`!document.querySelector('.viewer-video')`), 'viewer did not close after starting replacement');
+  await cdp.evaluate(`document.querySelector('.screen-keepalive:not([hidden]) .clip-card[data-trimming] .clip-thumb').click()`);
+  assert.equal(await cdp.evaluate(`Boolean(document.querySelector('.viewer-video'))`), false, 'pending clip must not open');
+  const neighbour = await (await fetch(`${base}/api/clips/smoke`)).json();
+  await cdp.evaluate(`window.__viceSmoke.socket.onmessage({data:JSON.stringify({type:'clip_saved',clip:{...${JSON.stringify(neighbour)},slug:'test-neighbour',name:'test-neighbour.mp4'}})})`);
+  await until(() => cdp.evaluate(`Array.from(document.querySelectorAll('.screen-keepalive:not([hidden]) .clip-card')).some(c=>c.querySelector('.clip-name')?.textContent==='test-neighbour')`), 'neighbour card did not appear');
+  await cdp.evaluate(`Array.from(document.querySelectorAll('.screen-keepalive:not([hidden]) .clip-card')).find(c=>c.querySelector('.clip-name')?.textContent==='test-neighbour').querySelector('.clip-thumb').click()`);
+  await until(() => cdp.evaluate(`Boolean(document.querySelector('.viewer-video'))`), 'neighbour viewer did not open');
+  assert(await cdp.evaluate(`(()=>{const buttons=Array.from(document.querySelectorAll('button[aria-label="Previous clip"],button[aria-label="Next clip"]'));return buttons.length>0&&buttons.every(b=>b.disabled);})()`), 'viewer must skip the pending clip');
+  await cdp.evaluate(`document.querySelector('.viewer-head .modal-close').click();window.__viceSmoke.socket.onmessage({data:JSON.stringify({type:'clip_deleted',slug:'test-neighbour'})})`);
+  await until(() => cdp.evaluate(`!document.querySelector('.viewer-video')`), 'neighbour viewer did not close');
   await cdp.evaluate(`Array.from(document.querySelectorAll('.nav-item')).find(b=>b.textContent.includes('Settings')).click()`);
   await until(() => cdp.evaluate(`Boolean(document.querySelector('select[aria-label="Theme"]'))`), 'navigation was blocked by background trim');
-  await cdp.evaluate(`window.__viceSmoke.restoreFetch(); window.__viceSmoke.trimRequests.forEach(request=>request.finish())`);
+  if (process.env.VICE_SMOKE_RENAME_PENDING === '1') {
+    await cdp.evaluate(`window.__viceSmoke.trimRequests.forEach(request=>request.finish())`);
+    await until(() => cdp.evaluate(`Boolean(window.__viceSmoke.finishRename)`), 'rename did not start after trim completed');
+    await cdp.evaluate(`Array.from(document.querySelectorAll('.nav-item')).find(b=>b.textContent.toLowerCase().includes('all clips')).click()`);
+    assert(await cdp.evaluate(`document.querySelector('.screen-keepalive:not([hidden]) .clip-card[data-trimming]')?.inert`), 'card became interactive during rename');
+    await cdp.evaluate(`window.__viceSmoke.holdRefresh=true; window.__viceSmoke.refreshRequests=[]; window.__viceSmoke.finishRename()`);
+    await until(() => cdp.evaluate(`Boolean(window.__viceSmoke.refreshRequests?.length)`), 'refresh did not start after rename');
+    assert(await cdp.evaluate(`document.querySelector('.screen-keepalive:not([hidden]) .clip-card[data-trimming]')?.inert`), 'card became interactive during refresh');
+    await cdp.evaluate(`window.__viceSmoke.holdRefresh=false; window.__viceSmoke.refreshRequests.forEach(finish=>finish()); window.__viceSmoke.restoreFetch()`);
+  } else await cdp.evaluate(`window.__viceSmoke.restoreFetch(); window.__viceSmoke.trimRequests.forEach(request=>request.finish())`);
   await until(() => cdp.evaluate(`!document.querySelector('.trim-job')`), 'completed trim progress remained visible');
   await cdp.evaluate(`Array.from(document.querySelectorAll('.nav-item')).find(b=>b.textContent.toLowerCase().includes('all clips')).click()`);
   await until(() => cdp.evaluate(`Boolean(document.querySelector('.clip-card .clip-thumb'))`), 'clip gallery did not reopen');
@@ -492,6 +586,11 @@ esac
       await delay(200);
     }
     await until(() => cdp.evaluate(`document.querySelectorAll('.screen-keepalive .clip-card').length === 201`), 'scrolling stopped at the first page');
+    const oldOpenMs = await cdp.evaluate(`new Promise(resolve=>{const start=performance.now();document.querySelector('.screen-keepalive .clip-card .clip-thumb').click();requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(performance.now()-start)));})`);
+    assert(oldOpenMs < 2000, `opening an existing clip blocked rendering for ${oldOpenMs}ms`);
+    await until(() => cdp.evaluate(`Boolean(document.querySelector('.viewer-video'))`), 'old clip viewer did not open');
+    await cdp.evaluate(`document.querySelector('.viewer-head .modal-close').click()`);
+    await until(() => cdp.evaluate(`!document.querySelector('.viewer-video')`), 'old clip viewer did not close');
     assert((await fetch(`${base}/api/trigger`, {method: 'POST'})).ok);
     await until(async () => {try {return (await fs.stat(path.join(root, 'clips/2026-replay.mp4'))).size === 7;} catch {return false;}}, 'fake replay never began writing');
     const statusStarted = Date.now();
@@ -505,7 +604,16 @@ esac
     const clips = (await (await fetch(`${base}/api/clips`)).json()).clips;
     const saved = clips.find(c => c.name === 'Vice_Clip_1.mp4');
     assert(saved && saved.duration > 7, 'published replay must have its finalized duration');
-    await cdp.evaluate(`{const card=Array.from(document.querySelectorAll('.clip-card')).find(c=>c.querySelector('.clip-name')?.textContent==='Vice_Clip_1');card.querySelector('.clip-thumb').click();}`);
+    let nativePlayback = null;
+    if (process.env.VICE_SMOKE_NATIVE === '1') {
+      const native = spawnSync('/usr/bin/python3', [path.join(repo, 'tools/ci/native-library-smoke.py'), base], {
+        encoding: 'utf8', timeout: 45000, env: {...process.env, GDK_BACKEND:'x11'},
+      });
+      assert.equal(native.status, 0, `native WebKit test failed: ${native.stdout}\n${native.stderr}`);
+      nativePlayback = JSON.parse(native.stdout.trim());
+    }
+    const newOpenMs = await cdp.evaluate(`new Promise(resolve=>{const card=Array.from(document.querySelectorAll('.clip-card')).find(c=>c.querySelector('.clip-name')?.textContent==='Vice_Clip_1');const start=performance.now();card.querySelector('.clip-thumb').click();requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(performance.now()-start)));})`);
+    assert(newOpenMs < 2000, `opening a new clip blocked rendering for ${newOpenMs}ms`);
     await until(() => cdp.evaluate(`{const v=document.querySelector('.viewer-video');v&&v.currentTime>0.2&&v.videoWidth>0&&!v.error}`), 'new replay stuck buffering', 30000);
     await cdp.evaluate(`document.querySelector('.viewer-video').pause()`);
     const after = saved.video_url;
@@ -523,6 +631,7 @@ esac
     assert(replaced.ok, await replaced.text());
     const trimmed = await (await fetch(`${base}/api/clips/${saved.slug}`)).json();
     assert(Math.abs(trimmed.duration - 1.5) < 0.15, JSON.stringify(trimmed));
+    assert.equal(trimmed.created_at, renamed.created_at, 'replacement must preserve the displayed date');
     const trimMs = Date.now() - trimStarted;
     await until(() => trimEvents.some(event=>event.phase==='uploading'&&event.progress===1), 'trim upload progress never completed');
     trimSocket.close();
@@ -532,7 +641,7 @@ esac
     const noOpMs = Date.now() - noOpStarted;
     assert(noOpMs < 500, `unchanged trim took ${noOpMs}ms`);
     assert.notEqual(trimmed.video_url, after, 'replace must invalidate the old playback revision');
-    lifecycle = {statusMs, hiddenCards, navigationTimes, galleryLayouts, galleryCards: 202, trimMs, trimEncoder:trimEvents.find(event=>event.phase==='encoding')?.encoder, noOpMs, literalName: renamed.name};
+    lifecycle = {statusMs, hiddenCards, navigationTimes, oldOpenMs, newOpenMs, nativePlayback, galleryLayouts, galleryCards: 202, trimMs, trimEncoder:trimEvents.find(event=>event.phase==='encoding')?.encoder, noOpMs, literalName: renamed.name};
     await cdp.evaluate(`document.querySelector('.viewer-head .modal-close').click()`);
     await until(() => cdp.evaluate(`!document.querySelector('.viewer-video')`), 'viewer did not close after trim');
     await cdp.evaluate(`Array.from(document.querySelectorAll('.nav-item')).find(b=>b.querySelector('span')?.textContent==='Settings').click()`);
@@ -676,6 +785,8 @@ esac
     deleteResponsiveness = true;
   }
   console.log(JSON.stringify({ok: true, originalQuality: original, firstFrameMs, discordEncoderShown, viewerLayouts, lifecycle, liveTags, keyboardSeek, thumbnailRecovery, replayCache, codecSettings, deleteResponsiveness, playedBeforeConversionFinished: !original, rangeRequests: true, ...result, screenshot}, null, 2));
+  }
+  }
 } catch (error) {
   console.error(error);
   if (cdp) { try { console.error('Page state:', await cdp.evaluate(`({url:location.href,visibility:document.visibilityState,seekEvents:window.__viceSmoke?.seekEvents,thumbnail:document.querySelector('.clip-card')?.getBoundingClientRect().toJSON(),body:document.body.innerText.slice(0,3000),videos:Array.from(document.querySelectorAll('video')).map(v=>({src:v.currentSrc,width:v.videoWidth,duration:v.duration,currentTime:v.currentTime,paused:v.paused,seeking:v.seeking,readyState:v.readyState,error:v.error&&{code:v.error.code,message:v.error.message}}))})`)); } catch {} }

@@ -132,6 +132,15 @@ export function Viewer(props: ViewerProps) {
   const smaller = Boolean(clip && quality?.slug === clip.slug && quality.smaller);
   const source = usePlaybackSession(clip?.slug, playbackUrl(clip, smaller), props.clip !== null);
   const buffer = useVideoBuffer(videoRef, props.clip !== null, source, clip?.duration ?? 0);
+  const [showWaiting, setShowWaiting] = useState(false);
+  useEffect(() => {
+    if (!props.clip || !buffer.waiting) {
+      setShowWaiting(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setShowWaiting(true), 750);
+    return () => window.clearTimeout(timer);
+  }, [props.clip?.slug, buffer.waiting]);
   useEffect(() => onWsMessage(msg => {
     const video = videoRef.current;
     if (msg.type === 'preview_ready' && msg.slug === clip?.slug && video?.currentSrc.includes('proxy=webm') && !Number.isFinite(video.duration)) {
@@ -671,6 +680,7 @@ export function Viewer(props: ViewerProps) {
               {paused ? <PlayGlyph /> : <PauseGlyph />}
             </button>
             <span className="viewer-timebadge mono">
+              {showWaiting && !failed ? <span role="status">{t('viewer.buffering')} · </span> : null}
               {formatDuration(position.current, true)} / {formatDuration(duration, true)}
             </span>
 

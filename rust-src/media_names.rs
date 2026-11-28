@@ -96,7 +96,20 @@ pub fn apply(
     files: &mut BTreeMap<String, PathBuf>,
     identities: &mut HashMap<PathBuf, FileIdentity>,
 ) {
+    let _ = apply_until(names, directory, image, files, identities, || false);
+}
+
+/// Returns false when interrupted; callers must discard the partial index.
+pub fn apply_until(
+    names: &Names,
+    directory: &Path,
+    image: bool,
+    files: &mut BTreeMap<String, PathBuf>,
+    identities: &mut HashMap<PathBuf, FileIdentity>,
+    stop: impl Fn() -> bool,
+) -> bool {
     for (path, record) in names {
+        if stop() { return false; }
         if record.image != image || path.parent() != Some(directory) {
             continue;
         }
@@ -118,6 +131,7 @@ pub fn apply(
         }
         identities.insert(path.clone(), identity);
     }
+    !stop()
 }
 
 pub fn mime(format: &str) -> Option<&'static str> {
@@ -134,6 +148,17 @@ pub fn mime(format: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn managed_name_scan_can_be_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mp4");
+        std::fs::write(&path, b"clip").unwrap();
+        let names = Names::from([(path, NamedMedia {id:"clip".into(), image:false, format:"mp4".into()})]);
+        let mut files = BTreeMap::new();
+        let mut identities = HashMap::new();
+        assert!(!apply_until(&names, dir.path(), false, &mut files, &mut identities, || true));
+        assert!(files.is_empty());
+    }
     #[test]
     fn duplicate_titles_count_up_without_overwriting_other_files() {
         let directory = tempfile::tempdir().unwrap();

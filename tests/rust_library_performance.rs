@@ -625,6 +625,57 @@ printf 'fixture-thumbnail' > "$last"
 }
 
 #[tokio::test]
+async fn running_thumbnail_yields_to_player_and_recovers_afterward() -> Result<()> {
+    let library = Library::start(1, true, "0").await?;
+    executable(
+        &library.root.path().join("bin/ffmpeg"),
+        r#"#!/bin/sh
+case " $* " in
+  *" -f image2 "*)
+    if [ ! -f thumbnail-ready ]; then
+      printf '%s\n' "$$" > thumbnail-started
+      exec sleep 30
+    fi
+    for last do :; done
+    printf 'fixture-thumbnail' > "$last"
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+    )?;
+
+    let url = format!("{}/t/clip-0", library.base);
+    let client = library.client.clone();
+    let thumbnail = tokio::spawn(async move { client.get(url).send().await });
+    let started = library.root.path().join("thumbnail-started");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.context("thumbnail extraction did not start")?;
+
+    // Hover requests also use /v/, but must not cancel an extraction.
+    let hover = library.client.get(format!("{}/v/clip-0", library.base)).send().await?;
+    assert!(hover.status().is_success());
+    let _ = hover.bytes().await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!thumbnail.is_finished(), "hover cancelled the running thumbnail");
+
+    let session: Value = library.client.post(format!("{}/api/clips/clip-0/playback-session", library.base))
+        .send().await?.error_for_status()?.json().await?;
+    let response = tokio::time::timeout(Duration::from_secs(3), thumbnail).await???.status();
+    assert_eq!(response, reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let id = session["id"].as_str().context("playback session id")?;
+    library.client.delete(format!("{}/api/playback/{id}", library.base)).send().await?.error_for_status()?;
+    std::fs::write(library.root.path().join("thumbnail-ready"), b"ready")?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let retry = library.client.get(format!("{}/t/clip-0", library.base)).send().await?;
+    assert_eq!(retry.status(), reqwest::StatusCode::OK);
+    assert_eq!(retry.bytes().await?.as_ref(), b"fixture-thumbnail");
+    Ok(())
+}
+
+#[tokio::test]
 async fn missing_thumbnails_resume_soon_after_playback_finishes() -> Result<()> {
     let library = Library::start(1, true, "0").await?;
     let video = library
