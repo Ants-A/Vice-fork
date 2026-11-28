@@ -134,7 +134,7 @@ export function draftFromConfig(config: Config): Draft {
     encoder: str(r.encoder, 'auto'),
     videoCodec: str(r.video_codec, 'hevc'),
     bitrateMbps: num(r.bitrate_mbps, 40),
-    bitrateMode: str(r.bitrate_mode, 'fixed'),
+    bitrateMode: str(r.bitrate_mode, 'range'),
     bitrateMinMbps: num(r.bitrate_min_mbps, 20),
     bitrateMaxMbps: num(r.bitrate_max_mbps, 50),
     colorDepth: String(r.color_depth ?? '8'),

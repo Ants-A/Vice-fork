@@ -2520,6 +2520,7 @@ while :; do sleep 0.1 & wait $!; done
     async fn gsr_rate_fallback_child() {
         let dir = PathBuf::from(std::env::var_os("VICE_FAKE_DIR").unwrap());
         let mut cfg = Config::default();
+        cfg.recording.bitrate_mode = "fixed".into();
         cfg.recording.bitrate_mbps = 20;
         cfg.recording.backend = "gsr".into();
         cfg.recording.gsr_source = "native".into();
@@ -2565,6 +2566,7 @@ while :; do sleep 0.1 & wait $!; done
         // codec has failed in both modes. The working mode must also be used
         // for a session recording.
         cfg = Config::default();
+        cfg.recording.bitrate_mode = "fixed".into();
         cfg.recording.backend = "gsr".into();
         cfg.recording.gsr_source = "native".into();
         cfg.recording.gsr_replay_storage = "ram".into();
@@ -2596,6 +2598,7 @@ while :; do sleep 0.1 & wait $!; done
     #[tokio::test]
     async fn gsr_replay_and_session_commands_use_default_rate_and_preserve_overrides() {
         let mut cfg = Config::default();
+        cfg.recording.bitrate_mode = "fixed".into();
         cfg.recording.gsr_source = "native".into();
         cfg.recording.gsr_replay_storage = "ram".into();
         cfg.recording.bitrate_mbps = 20;

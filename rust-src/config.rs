@@ -21,7 +21,7 @@ section!(RecordingConfig {
     buffer_duration: i64 = 120, clip_duration: i64 = 20, fps: i64 = 60,
     display: Option<String> = None, follow_mouse_display: bool = false,
     window_capture: bool = false, resolution: Option<String> = None,
-    encoder: String = "auto".into(), video_codec: String = "hevc".into(), crf: i64 = 23, bitrate_mbps: i64 = 40, bitrate_mode: String = "fixed".into(), bitrate_min_mbps: i64 = 20, bitrate_max_mbps: i64 = 50, color_depth: String = "8".into(),
+    encoder: String = "auto".into(), video_codec: String = "hevc".into(), crf: i64 = 23, bitrate_mbps: i64 = 40, bitrate_mode: String = "range".into(), bitrate_min_mbps: i64 = 20, bitrate_max_mbps: i64 = 50, color_depth: String = "8".into(),
     backend: String = "auto".into(), capture_audio: bool = true,
     desktop_volume: f64 = 1., microphone_volume: f64 = 1., capture_microphone: bool = false,
     microphone_source: String = "default_input".into(), microphone_mono: bool = false,
@@ -423,7 +423,7 @@ mod tests {
     fn recording_bitrate_defaults_and_roundtrips() {
         let mut cfg: Config = toml::from_str("[recording]\nencoder='auto'\n").unwrap();
         assert_eq!(cfg.recording.bitrate_mbps, 40);
-        assert_eq!(cfg.recording.bitrate_mode, "fixed");
+        assert_eq!(cfg.recording.bitrate_mode, "range");
         assert_eq!((cfg.recording.bitrate_min_mbps, cfg.recording.bitrate_max_mbps), (20, 50));
         for rate in [0, 5, 10, 15, 20, 25, 30, 40, 50, 200] {
             cfg.recording.bitrate_mbps = rate;
