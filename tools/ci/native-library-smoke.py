@@ -205,6 +205,10 @@ script = r'''(() => {
   }
   if (__TRIM__ && s.stage===10 && !document.querySelector('.trim-job') && !document.querySelector('.clip-card[data-trimming]')) s.stage=11;
   s.video=video ? {ready:video.readyState,time:video.currentTime,paused:video.paused,error:video.error?.code,source:video.currentSrc.replace(/\?.*/, '')} : null;
+  if (video) {
+    const v=video.getBoundingClientRect(), p=document.querySelector('.viewer-stage').getBoundingClientRect();
+    s.fit={dx:v.x-p.x,dy:v.y-p.y,dw:v.width-p.width,dh:v.height-p.height,objectFit:getComputedStyle(video).objectFit};
+  }
   s.cardCount=cards.length;
   return JSON.stringify(s);
 })()'''.replace('__TARGET__', json.dumps(os.environ.get('VICE_NATIVE_TARGET', 'Vice_Clip_1'))).replace('__HOVER__', 'true' if os.environ.get('VICE_NATIVE_HOVER') == '1' else 'false').replace('__TRIM__', 'true' if trim_test else 'false').replace('__WAIT__', 'true' if wait_test else 'false').replace('__FALLBACK__', 'true' if os.environ.get('VICE_NATIVE_FRAME_FALLBACK') == '1' else 'false')
@@ -244,4 +248,6 @@ print(json.dumps(result))
 valid_trim = not trim_test or (result.get('trim', {}).get('inert') and result['trim']['opacity'] < 1 and result['trim']['duration'] == '4s' and result['trim']['frame'] and result['trim']['blocked'] and (os.environ.get('VICE_NATIVE_FRAME_FALLBACK') != '1' or result['trim']['fallback']))
 valid_wait = not wait_test or all(result.get(key) for key in ('waitingSeen', 'closeEnabled', 'closedDuringWait', 'waitingCleared'))
 valid_playing = not wait_test or (len(result.get('playing', [])) == 2 and all(result['playing']))
-sys.exit(0 if result.get('stage') == (11 if trim_test else 5) and max(result['times']) < 2000 and result['largestGap'] < 2000 and valid_playing and valid_trim and valid_wait else 1)
+fit = result.get('fit', {})
+valid_fit = fit.get('objectFit') == 'contain' and all(abs(fit.get(key, float('inf'))) < 1 for key in ('dx', 'dy', 'dw', 'dh'))
+sys.exit(0 if result.get('stage') == (11 if trim_test else 5) and max(result['times']) < 2000 and result['largestGap'] < 2000 and valid_playing and valid_trim and valid_wait and (trim_test or valid_fit) else 1)

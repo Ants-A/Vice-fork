@@ -537,7 +537,7 @@ esac
       await delay(400);
       const layout = await cdp.evaluate(`(()=>{
         const rect=selector=>{const r=document.querySelector(selector).getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height,bottom:r.bottom,right:r.right};};
-        return {stack:rect('.viewer-stack'),video:rect('.viewer-stage'),controls:rect('.player-bar'),actions:rect('.viewer-foot-btns'),close:rect('.viewer-head .modal-close'),padding:parseFloat(getComputedStyle(document.querySelector('.video-viewer-scrim')).paddingLeft)};
+        return {stack:rect('.viewer-stack'),video:rect('.viewer-stage'),picture:rect('.viewer-video'),controls:rect('.player-bar'),actions:rect('.viewer-foot-btns'),close:rect('.viewer-head .modal-close'),padding:parseFloat(getComputedStyle(document.querySelector('.video-viewer-scrim')).paddingLeft)};
       })()`);
       const margin = Math.max(layout.padding, (width - 880) / 4);
       assert(Math.abs(layout.stack.x - margin) < 1, `viewer should halve its old side margins at ${width}px: ${JSON.stringify(layout)}`);
@@ -545,6 +545,7 @@ esac
         assert(layout[key].y >= layout.padding - 1 && layout[key].bottom <= height - layout.padding + 1, `${key} is clipped at ${width}x${height}: ${JSON.stringify(layout)}`);
       }
       assert(layout.video.height > 80, 'the enlarged viewer must retain visible video');
+      assert(Math.abs(layout.picture.x - layout.video.x) < 1 && Math.abs(layout.picture.y - layout.video.y) < 1 && Math.abs(layout.picture.width - layout.video.width) < 1 && Math.abs(layout.picture.height - layout.video.height) < 1, `video must fit the stage at ${width}x${height}: ${JSON.stringify(layout)}`);
       viewerLayouts.push({width, height, margin: layout.stack.x, videoWidth: layout.video.width, videoHeight: layout.video.height});
       if (width === 1920) {
         const large = await cdp.send('Page.captureScreenshot', {format: 'png', captureBeyondViewport: false});
