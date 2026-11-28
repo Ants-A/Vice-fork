@@ -736,6 +736,48 @@ esac
   const png = await cdp.send('Page.captureScreenshot', {format: 'png', captureBeyondViewport: false});
   await fs.writeFile(screenshot, Buffer.from(png.data, 'base64'));
   let codecSettings = false;
+  if (process.env.VICE_SMOKE_BITRATE_RANGE === '1') {
+    await cdp.evaluate(`document.querySelector('.viewer-head .modal-close')?.click()`);
+    await cdp.evaluate(`Array.from(document.querySelectorAll('.nav-item')).find(b=>b.querySelector('span')?.textContent==='Settings').click()`);
+    await until(() => cdp.evaluate(`Boolean(document.querySelector('select[aria-label="Recording bitrate"]'))`), 'bitrate setting was not rendered');
+    await cdp.evaluate(`{const s=document.querySelector('select[aria-label="Recording bitrate"]');s.value='range';s.dispatchEvent(new Event('change',{bubbles:true}));}`);
+    await until(() => cdp.evaluate(`Boolean(document.querySelector('.bitrate-range-track'))`), 'range bar missing');
+    await cdp.evaluate(`document.querySelector('.bitrate-range-track').scrollIntoView({block:'center'})`);
+    const values = () => cdp.evaluate(`Array.from(document.querySelectorAll('.bitrate-range-track input')).map(i=>Number(i.value))`);
+    const drag = async (which, value, offset = 0) => {
+      const point = await cdp.evaluate(`{const el=document.querySelectorAll('.bitrate-range-track input')[${which}],r=el.getBoundingClientRect();({x:r.left+9+(Number(el.value)-1)/199*(r.width-18)+${offset},y:r.top+r.height/2,w:r.width,left:r.left})}`);
+      const end = point.left + 9 + (value - 1) / 199 * (point.w - 18);
+      await cdp.send('Input.dispatchMouseEvent',{type:'mouseMoved',x:point.x,y:point.y});
+      await cdp.send('Input.dispatchMouseEvent',{type:'mousePressed',x:point.x,y:point.y,button:'left',clickCount:1});
+      await cdp.send('Input.dispatchMouseEvent',{type:'mouseMoved',x:end,y:point.y,button:'left',buttons:1});
+      await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',x:end,y:point.y,button:'left',clickCount:1});
+    };
+    await drag(0, 10);
+    assert.deepEqual(await values(), [10, 50], 'minimum thumb did not drag');
+    await drag(1, 60);
+    assert.deepEqual(await values(), [10, 60], 'maximum thumb did not drag');
+    await drag(1, 10);
+    assert.deepEqual(await values(), [10, 10], 'thumbs did not meet');
+    await drag(0, 5, -10);
+    assert.deepEqual(await values(), [5, 10], 'coincident minimum thumb could not drag');
+    await drag(0, 10);
+    await drag(1, 20, 10);
+    assert.deepEqual(await values(), [10, 20], 'coincident maximum thumb could not drag');
+    for (const [which, key, expected] of [[0, 'ArrowLeft', [9,20]], [1, 'ArrowRight', [9,21]]]) {
+      await cdp.evaluate(`document.querySelectorAll('.bitrate-range-track input')[${which}].focus()`);
+      await cdp.send('Input.dispatchKeyEvent',{type:'keyDown',key,code:key,windowsVirtualKeyCode:key==='ArrowLeft'?37:39});
+      await cdp.send('Input.dispatchKeyEvent',{type:'keyUp',key,code:key,windowsVirtualKeyCode:key==='ArrowLeft'?37:39});
+      assert.deepEqual(await values(), expected, `${key} did not adjust thumb`);
+    }
+    await drag(1, 9);
+    assert.deepEqual(await values(), [9, 9], 'thumbs did not meet for keyboard test');
+    for (const [which, key, expected] of [[0, 'ArrowLeft', [8,9]], [0, 'ArrowRight', [9,9]], [1, 'ArrowRight', [9,10]]]) {
+      await cdp.evaluate(`document.querySelectorAll('.bitrate-range-track input')[${which}].focus()`);
+      await cdp.send('Input.dispatchKeyEvent',{type:'keyDown',key,code:key,windowsVirtualKeyCode:key==='ArrowLeft'?37:39});
+      await cdp.send('Input.dispatchKeyEvent',{type:'keyUp',key,code:key,windowsVirtualKeyCode:key==='ArrowLeft'?37:39});
+      assert.deepEqual(await values(), expected, `${key} did not adjust coincident thumb`);
+    }
+  }
   if (process.env.VICE_SMOKE_CODEC === '1') {
     await cdp.evaluate(`document.querySelector('.viewer-head .modal-close')?.click()`);
     await cdp.evaluate(`Array.from(document.querySelectorAll('.nav-item')).find(b=>b.querySelector('span')?.textContent==='Settings').click()`);

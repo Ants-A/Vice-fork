@@ -1,4 +1,4 @@
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState, type CSSProperties} from 'react';
 
 import {api} from '../lib/api';
 import type {KeyOverlayState} from '../lib/types';
@@ -482,6 +482,43 @@ export function Settings() {
               ]}
             />
           </Row>
+
+          <Row label={t('settings.recordingBitrate')} help={t('settings.recordingBitrateHelp')}>
+            <Select
+              label={t('settings.recordingBitrate')}
+              value={draft.bitrateMode === 'range' ? 'range' : String(draft.bitrateMbps)}
+              onChange={value => value === 'range'
+                ? update({bitrateMode: 'range', bitrateMbps: draft.bitrateMbps || 40})
+                : update({bitrateMode: 'fixed', bitrateMbps: Number(value)})}
+              options={[
+                ['0', t('settings.recordingBitrateQuality')],
+                ['range', t('settings.recordingBitrateRange')],
+                ...Array.from(new Set([5, 10, 15, 20, 25, 30, 40, 50, ...(draft.bitrateMbps > 0 ? [draft.bitrateMbps] : [])]))
+                  .sort((a, b) => a - b).map(value => [String(value), t('settings.recordingBitrateOption', {bitrate: value})] as [string, string]),
+              ]}
+            />
+          </Row>
+
+          {draft.bitrateMode === 'range' ? (
+            <Row label={t('settings.recordingBitrateRangeLabel')} help={t('settings.recordingBitrateRangeHelp')} stack>
+              <div className="bitrate-range">
+                <div className="bitrate-range-labels">
+                  <span>{t('settings.recordingBitrateMinimum')}: {t('settings.recordingBitrateOption', {bitrate: draft.bitrateMinMbps})}</span>
+                  <span>{t('settings.recordingBitrateMaximum')}: {t('settings.recordingBitrateOption', {bitrate: draft.bitrateMaxMbps})}</span>
+                </div>
+                <div className="bitrate-range-track" data-equal={draft.bitrateMinMbps === draft.bitrateMaxMbps || undefined} style={{'--range-start': `${(draft.bitrateMinMbps - 1) / 199 * 100}%`, '--range-end': `${(draft.bitrateMaxMbps - 1) / 199 * 100}%`} as CSSProperties}>
+                  <input type="range" min={1} max={200} step={1} value={draft.bitrateMinMbps}
+                    aria-label={t('settings.recordingBitrateMinimum')}
+                    aria-valuetext={t('settings.recordingBitrateOption', {bitrate: draft.bitrateMinMbps})}
+                    onChange={event => update({bitrateMinMbps: Math.min(Number(event.target.value), draft.bitrateMaxMbps)})} />
+                  <input type="range" min={1} max={200} step={1} value={draft.bitrateMaxMbps}
+                    aria-label={t('settings.recordingBitrateMaximum')}
+                    aria-valuetext={t('settings.recordingBitrateOption', {bitrate: draft.bitrateMaxMbps})}
+                    onChange={event => update({bitrateMaxMbps: Math.max(Number(event.target.value), draft.bitrateMinMbps)})} />
+                </div>
+              </div>
+            </Row>
+          ) : null}
 
           <Row label={t('settings.encoder')} help={t('settings.encoderHelp')}>
             <Select

@@ -21,7 +21,7 @@ section!(RecordingConfig {
     buffer_duration: i64 = 120, clip_duration: i64 = 20, fps: i64 = 60,
     display: Option<String> = None, follow_mouse_display: bool = false,
     window_capture: bool = false, resolution: Option<String> = None,
-    encoder: String = "auto".into(), video_codec: String = "hevc".into(), crf: i64 = 23, color_depth: String = "8".into(),
+    encoder: String = "auto".into(), video_codec: String = "hevc".into(), crf: i64 = 23, bitrate_mbps: i64 = 40, bitrate_mode: String = "fixed".into(), bitrate_min_mbps: i64 = 20, bitrate_max_mbps: i64 = 50, color_depth: String = "8".into(),
     backend: String = "auto".into(), capture_audio: bool = true,
     desktop_volume: f64 = 1., microphone_volume: f64 = 1., capture_microphone: bool = false,
     microphone_source: String = "default_input".into(), microphone_mono: bool = false,
@@ -289,6 +289,18 @@ impl Config {
         if !(0..=51).contains(&self.recording.crf) {
             bail!("recording.crf must be between 0 and 51");
         }
+        if !(0..=200).contains(&self.recording.bitrate_mbps) {
+            bail!("recording.bitrate_mbps must be between 0 and 200");
+        }
+        if !["fixed", "range"].contains(&self.recording.bitrate_mode.as_str()) {
+            bail!("recording.bitrate_mode must be fixed or range");
+        }
+        if !(1..=200).contains(&self.recording.bitrate_min_mbps)
+            || !(1..=200).contains(&self.recording.bitrate_max_mbps)
+            || self.recording.bitrate_min_mbps > self.recording.bitrate_max_mbps
+        {
+            bail!("recording bitrate range must be between 1 and 200 Mbps, with minimum no greater than maximum");
+        }
         if ![24, 30, 50, 60].contains(&self.sharing.discord_fps) {
             bail!("sharing.discord_fps must be 24, 30, 50 or 60");
         }
@@ -406,6 +418,32 @@ mod tests {
         assert!(cfg.validate().is_err());
         cfg.normalize();
         assert_eq!(cfg.recording.video_codec, "hevc");
+    }
+    #[test]
+    fn recording_bitrate_defaults_and_roundtrips() {
+        let mut cfg: Config = toml::from_str("[recording]\nencoder='auto'\n").unwrap();
+        assert_eq!(cfg.recording.bitrate_mbps, 40);
+        assert_eq!(cfg.recording.bitrate_mode, "fixed");
+        assert_eq!((cfg.recording.bitrate_min_mbps, cfg.recording.bitrate_max_mbps), (20, 50));
+        for rate in [0, 5, 10, 15, 20, 25, 30, 40, 50, 200] {
+            cfg.recording.bitrate_mbps = rate;
+            cfg.validate().unwrap();
+            let parsed: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+            assert_eq!(parsed.recording.bitrate_mbps, rate);
+        }
+        cfg.recording.bitrate_mbps = -1;
+        assert!(cfg.validate().is_err());
+        cfg.recording.bitrate_mbps = 201;
+        assert!(cfg.validate().is_err());
+        cfg.recording.bitrate_mbps = 40;
+        cfg.recording.bitrate_mode = "range".into();
+        cfg.recording.bitrate_min_mbps = 35;
+        cfg.recording.bitrate_max_mbps = 75;
+        cfg.validate().unwrap();
+        let parsed: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!((parsed.recording.bitrate_mode.as_str(), parsed.recording.bitrate_min_mbps, parsed.recording.bitrate_max_mbps), ("range", 35, 75));
+        cfg.recording.bitrate_min_mbps = 76;
+        assert!(cfg.validate().is_err());
     }
     #[test]
     fn hotkey_collision_after_canonicalization() {

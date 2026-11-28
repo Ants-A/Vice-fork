@@ -20,6 +20,10 @@ export interface Draft {
   container: string;
   encoder: string;
   videoCodec: string;
+  bitrateMbps: number;
+  bitrateMode: string;
+  bitrateMinMbps: number;
+  bitrateMaxMbps: number;
   colorDepth: string;
   backend: string;
   gsrSource: string;
@@ -129,6 +133,10 @@ export function draftFromConfig(config: Config): Draft {
     container: str(r.container, 'mp4'),
     encoder: str(r.encoder, 'auto'),
     videoCodec: str(r.video_codec, 'hevc'),
+    bitrateMbps: num(r.bitrate_mbps, 40),
+    bitrateMode: str(r.bitrate_mode, 'fixed'),
+    bitrateMinMbps: num(r.bitrate_min_mbps, 20),
+    bitrateMaxMbps: num(r.bitrate_max_mbps, 50),
     colorDepth: String(r.color_depth ?? '8'),
     backend: str(r.backend, 'auto'),
     gsrSource: str(r.gsr_source, 'auto'),
@@ -239,6 +247,10 @@ export function patchFromDraft(draft: Draft): Record<string, Record<string, unkn
       container: draft.container,
       encoder: draft.encoder,
       video_codec: draft.videoCodec,
+      bitrate_mbps: draft.bitrateMbps,
+      bitrate_mode: draft.bitrateMode,
+      bitrate_min_mbps: draft.bitrateMinMbps,
+      bitrate_max_mbps: draft.bitrateMaxMbps,
       color_depth: draft.colorDepth,
       backend: draft.backend,
       gsr_source: draft.gsrSource,
