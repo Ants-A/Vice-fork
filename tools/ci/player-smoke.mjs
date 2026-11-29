@@ -101,7 +101,8 @@ async function stop(child) {
 try {
   for (const name of ['run', 'clips', 'images', 'bin', 'tmp']) await fs.mkdir(path.join(root, name));
   const supplied = process.env.VICE_SMOKE_MEDIA;
-  const fixtureArgs = supplied && process.env.VICE_SMOKE_REMOTE_SOURCE === '1'
+  const audioSmoke = process.env.VICE_SMOKE_AUDIO === '1';
+  const fixtureArgs = audioSmoke ? ['-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=15', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-f', 'lavfi', '-i', 'sine=frequency=880:sample_rate=48000', '-t', '8', '-map', '0:v', '-map', '1:a', '-map', '2:a', '-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '1', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-metadata:s:a:0', 'title=Device', '-metadata:s:a:1', 'title=Microphone', '-movflags', '+faststart'] : supplied && process.env.VICE_SMOKE_REMOTE_SOURCE === '1'
     ? ['-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=15', '-t', '8', '-c:v', 'libx265', '-x265-params', 'pools=none:frame-threads=1:log-level=error', '-threads', '1', '-pix_fmt', 'yuv420p', '-movflags', '+faststart']
     : supplied ? ['-i', supplied, '-t', '8', '-map', '0:v:0', '-c', 'copy', '-movflags', '+faststart']
     : ['-f', 'lavfi', '-i', `testsrc2=size=${original ? '1280x720:rate=60' : '320x180:rate=15'}`, '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '8', '-c:v', 'libx264', '-preset', 'ultrafast', ...(original ? ['-b:v', '45M', '-minrate', '45M', '-maxrate', '45M', '-bufsize', '90M', '-x264-params', 'nal-hrd=cbr:force-cfr=1'] : []), '-threads', '1', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart'];
@@ -136,7 +137,7 @@ esac
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   const realLibrary = process.env.VICE_SMOKE_REAL_LIBRARY;
-  const config = `[recording]\nbackend="gsr"\ngsr_source="native"\ncapture_audio=false\n[output]\ndirectory=${JSON.stringify(realLibrary || path.join(root, 'clips'))}\nimage_directory=${JSON.stringify(path.join(root, 'images'))}\nauto_playlist_by_game=false\ntag_clips_with_game=false\n[sharing]\nenabled=false\ncloudflare_tunnel=false\nport=${port}\n[discord]\nenabled=false\n[updates]\ncheck_on_start=false\n[hotkeys]\nclip=""\n[notifications]\nsound_volume=0.0\n${process.env.VICE_SMOKE_THUMBNAILS === '1' ? '[ui]\nthumbnail_quality="medium"\n' : ''}`;
+  const config = `[recording]\nbackend="gsr"\ngsr_source="native"\nbitrate_mode="fixed"\ncapture_audio=false\n[output]\ndirectory=${JSON.stringify(realLibrary || path.join(root, 'clips'))}\nimage_directory=${JSON.stringify(path.join(root, 'images'))}\nauto_playlist_by_game=false\ntag_clips_with_game=false\n[sharing]\nenabled=false\ncloudflare_tunnel=false\nport=${port}\n[discord]\nenabled=false\n[updates]\ncheck_on_start=false\n[hotkeys]\nclip=""\n[notifications]\nsound_volume=0.0\n${process.env.VICE_SMOKE_THUMBNAILS === '1' ? '[ui]\nthumbnail_quality="medium"\n' : ''}`;
   await fs.writeFile(path.join(root, 'config.toml'), config);
   if (process.env.VICE_SMOKE_LIVE_TAGS === '1') {
     await fs.mkdir(path.join(root,'data'), {recursive:true});
@@ -204,7 +205,9 @@ esac
     const originalCanPlay = HTMLMediaElement.prototype.canPlayType;
     HTMLMediaElement.prototype.canPlayType = function(type) {return ${forceWebm ? '/mp4|avc1|hvc1|hev1/i.test(type)' : 'false'} ? '' : originalCanPlay.call(this, type);};
     localStorage.setItem('vice_tutorial_shown','1');localStorage.setItem('vice_whats_new_seen','2.17.0');localStorage.setItem('vice-muted','1');
-    window.__viceSmoke={bufferObserved:false};
+    window.__viceSmoke={bufferObserved:false,gains:[]};
+    const originalGain = AudioContext.prototype.createGain;
+    AudioContext.prototype.createGain = function() { const gain = originalGain.call(this); window.__viceSmoke.gains.push(gain); return gain; };
     const NativeWebSocket = window.WebSocket;
     window.WebSocket = class extends NativeWebSocket {
       constructor(...args) { super(...args); window.__viceSmoke.socket = this; }
@@ -291,6 +294,16 @@ esac
   if (!original) await until(() => cdp.evaluate(`window.__viceSmoke.bufferObserved`), 'buffered timeline never became visible');
   assert.equal(await cdp.evaluate(`document.querySelectorAll('.video-buffering').length`), 0, 'buffering overlay must be absent');
   await until(() => cdp.evaluate(`(()=>{const v=document.querySelector('.viewer-video');return Boolean(v&&${original ? "!v.currentSrc.includes('proxy=')" : "v.currentSrc.includes('proxy=" + previewQuery + "')"}&&v.videoWidth>0&&v.currentTime>0&&!v.paused&&!v.error);})()`), 'WebM fallback never reached active video playback', 60000);
+  if (audioSmoke) {
+    await until(() => cdp.evaluate(`document.querySelectorAll('.viewer-source input:not(:disabled)').length === 2`), 'separate audio streams did not become ready', 30000);
+    const initialLevels = await cdp.evaluate(`Array.from(document.querySelectorAll('.viewer-source input')).map(i=>Number(i.value))`);
+    assert.deepEqual(initialLevels, [100, 100], 'audio sources should start at 100%');
+    await cdp.evaluate(`{const inputs=document.querySelectorAll('.viewer-source input');for(const [i,value] of [[0,400],[1,50]]){Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(inputs[i],value);inputs[i].dispatchEvent(new Event('input',{bubbles:true}));}}`);
+    await until(() => cdp.evaluate(`Array.from(document.querySelectorAll('.viewer-source input')).map(i=>Number(i.value)).join(',')==='400,50'`), 'independent source sliders did not update');
+    // Unmute to inspect the actual GainNodes rather than only the displayed values.
+    await cdp.evaluate(`document.querySelector('.player-volume button').click()`);
+    await until(() => cdp.evaluate(`{const g=window.__viceSmoke.gains.slice(-2).map(n=>n.gain.value);g.length===2&&g[0]>0&&Math.abs(g[0]/g[1]-8)<0.01}`), 'independent gains did not apply 400% and 50%', 5000);
+  }
   const firstFrameMs = Date.now() - openedAt;
   if (process.env.VICE_SMOKE_MEDIA_DELAY === '1') {
     await until(() => cdp.evaluate(`!document.querySelector('.viewer-timebadge')?.textContent.includes('Buffering video')`), 'loading status did not clear once playback started');
@@ -483,7 +496,7 @@ esac
   await cdp.evaluate(`document.querySelector('.viewer-head .modal-close').click();window.__viceSmoke.socket.onmessage({data:JSON.stringify({type:'clip_deleted',slug:'test-neighbour'})})`);
   await until(() => cdp.evaluate(`!document.querySelector('.viewer-video')`), 'neighbour viewer did not close');
   await cdp.evaluate(`Array.from(document.querySelectorAll('.nav-item')).find(b=>b.textContent.includes('Settings')).click()`);
-  await until(() => cdp.evaluate(`Boolean(document.querySelector('select[aria-label="Theme"]'))`), 'navigation was blocked by background trim');
+  await until(() => cdp.evaluate(`Boolean(document.querySelector('[role=combobox][aria-label="Theme"]'))`), 'navigation was blocked by background trim');
   if (process.env.VICE_SMOKE_RENAME_PENDING === '1') {
     await cdp.evaluate(`window.__viceSmoke.trimRequests.forEach(request=>request.finish())`);
     await until(() => cdp.evaluate(`Boolean(window.__viceSmoke.finishRename)`), 'rename did not start after trim completed');
@@ -646,9 +659,9 @@ esac
     await cdp.evaluate(`document.querySelector('.viewer-head .modal-close').click()`);
     await until(() => cdp.evaluate(`!document.querySelector('.viewer-video')`), 'viewer did not close after trim');
     await cdp.evaluate(`Array.from(document.querySelectorAll('.nav-item')).find(b=>b.querySelector('span')?.textContent==='Settings').click()`);
-    await until(() => cdp.evaluate(`Boolean(document.querySelector('select[aria-label="Theme"]'))`), 'appearance selector missing');
+    await until(() => cdp.evaluate(`Boolean(document.querySelector('[role=combobox][aria-label="Theme"]'))`), 'appearance selector missing');
     assert.equal(await cdp.evaluate(`document.documentElement.dataset.appearance`), 'light');
-    await cdp.evaluate(`{const select=document.querySelector('select[aria-label="Theme"]');select.value='dark';select.dispatchEvent(new Event('change',{bubbles:true}));}`);
+    await cdp.evaluate(`document.querySelector('[role=combobox][aria-label="Theme"]').click();Array.from(document.querySelectorAll('[role=option]')).find(o=>o.textContent==='Dark').click()`);
     await until(() => cdp.evaluate(`document.documentElement.dataset.appearance==='dark'&&getComputedStyle(document.documentElement).getPropertyValue('--vice-bg').trim()==='#040506'`), 'dark theme did not apply');
     await until(async () => (await (await fetch(`${base}/api/config`)).json()).ui?.theme === 'dark', 'dark theme was not persisted');
     const icon = await cdp.evaluate(`(()=>{const canvas=document.createElement('canvas');canvas.width=canvas.height=96;const ctx=canvas.getContext('2d');ctx.fillStyle='#ff5722';ctx.fillRect(0,0,96,96);return canvas.toDataURL('image/png');})()`);
@@ -739,8 +752,9 @@ esac
   if (process.env.VICE_SMOKE_BITRATE_RANGE === '1') {
     await cdp.evaluate(`document.querySelector('.viewer-head .modal-close')?.click()`);
     await cdp.evaluate(`Array.from(document.querySelectorAll('.nav-item')).find(b=>b.querySelector('span')?.textContent==='Settings').click()`);
-    await until(() => cdp.evaluate(`Boolean(document.querySelector('select[aria-label="Recording bitrate"]'))`), 'bitrate setting was not rendered');
-    await cdp.evaluate(`{const s=document.querySelector('select[aria-label="Recording bitrate"]');s.value='range';s.dispatchEvent(new Event('change',{bubbles:true}));}`);
+    await until(() => cdp.evaluate(`Boolean(document.querySelector('[role=combobox][aria-label="Recording bitrate"]'))`), 'bitrate setting was not rendered');
+    await cdp.evaluate(`document.querySelector('[role=combobox][aria-label="Recording bitrate"]').click()`);
+    await cdp.evaluate(`Array.from(document.querySelectorAll('[role=option]')).find(o=>o.textContent==='Quality-based').click()`);
     await until(() => cdp.evaluate(`Boolean(document.querySelector('.bitrate-range-track'))`), 'range bar missing');
     await cdp.evaluate(`document.querySelector('.bitrate-range-track').scrollIntoView({block:'center'})`);
     const values = () => cdp.evaluate(`Array.from(document.querySelectorAll('.bitrate-range-track input')).map(i=>Number(i.value))`);
@@ -781,10 +795,10 @@ esac
   if (process.env.VICE_SMOKE_CODEC === '1') {
     await cdp.evaluate(`document.querySelector('.viewer-head .modal-close')?.click()`);
     await cdp.evaluate(`Array.from(document.querySelectorAll('.nav-item')).find(b=>b.querySelector('span')?.textContent==='Settings').click()`);
-    await until(() => cdp.evaluate(`Boolean(document.querySelector('select[aria-label="Recording and sharing codec"]'))`), 'codec setting was not rendered');
-    assert.equal(await cdp.evaluate(`document.querySelector('select[aria-label="Recording and sharing codec"]').value`), 'hevc', 'new codec preference must default to HEVC');
+    await until(() => cdp.evaluate(`Boolean(document.querySelector('[role=combobox][aria-label="Recording and sharing codec"]'))`), 'codec setting was not rendered');
+    assert.equal(await cdp.evaluate(`document.querySelector('[role=combobox][aria-label="Recording and sharing codec"]').textContent`), 'H.265 / HEVC (recommended)', 'new codec preference must default to HEVC');
     for (const codec of ['h264', 'hevc']) {
-      await cdp.evaluate(`{const select=document.querySelector('select[aria-label="Recording and sharing codec"]');select.value='${codec}';select.dispatchEvent(new Event('change',{bubbles:true}));}`);
+      await cdp.evaluate(`document.querySelector('[role=combobox][aria-label="Recording and sharing codec"]').click();Array.from(document.querySelectorAll('[role=option]')).find(o=>o.textContent.startsWith('${codec === 'h264' ? 'H.264' : 'H.265'}')).click()`);
       await until(() => cdp.evaluate(`Boolean(document.querySelector('.save-bar[data-dirty] .btn:not(.btn-quiet):not(:disabled)'))`), 'codec change was not saveable');
       await cdp.evaluate(`document.querySelector('.save-bar .btn:not(.btn-quiet)').click()`);
       await until(async () => {
@@ -794,7 +808,7 @@ esac
       await until(() => cdp.evaluate(`!document.querySelector('.save-bar[data-dirty]')`), 'saved codec remained dirty');
       await cdp.evaluate(`Array.from(document.querySelectorAll('.nav-item')).find(b=>b.querySelector('span')?.textContent==='All Clips').click()`);
       await cdp.evaluate(`Array.from(document.querySelectorAll('.nav-item')).find(b=>b.querySelector('span')?.textContent==='Settings').click()`);
-      await until(() => cdp.evaluate(`document.querySelector('select[aria-label="Recording and sharing codec"]')?.value==='${codec}'`), 'saved codec was lost after leaving settings');
+      await until(() => cdp.evaluate(`document.querySelector('[role=combobox][aria-label="Recording and sharing codec"]')?.textContent.startsWith('${codec === 'h264' ? 'H.264' : 'H.265'}')`), 'saved codec was lost after leaving settings');
     }
     codecSettings = true;
   }

@@ -120,7 +120,7 @@ fi
         r#"#!/bin/sh
 case "$1" in
     --info) printf 'section=video_codecs\nh264\n'; exit 0 ;;
-    --help) printf '%s\n' '-w -f -r -c -a -o'; exit 0 ;;
+    --help) printf '%s\n' '-w -f -r -c -a -o -bm -ffmpeg-video-opts'; exit 0 ;;
     --list-*) exit 0 ;;
 esac
 number=0

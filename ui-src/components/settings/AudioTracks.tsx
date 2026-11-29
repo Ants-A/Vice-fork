@@ -1,5 +1,5 @@
 import {IconClose} from '../Icons';
-import {Slider} from './Fields';
+import {Select, Slider} from './Fields';
 import {tracksLostWithoutDesktopAudio} from '../../lib/settingsDraft';
 import {t} from '../../lib/i18n';
 
@@ -77,19 +77,8 @@ export function AudioTracks({
   return (
     <div className="tracks">
       <div className="tracks-add">
-        <div className="select-wrap">
-          <select
-            className="select"
-            value={pick}
-            aria-label={t('audioTracks.sourceToAdd')}
-            onChange={e => onPickChange(e.target.value)}>
-            {sources.map(source => (
-              <option key={source.id} value={source.id}>
-                {source.label || source.id}
-              </option>
-            ))}
-          </select>
-        </div>
+        <Select value={pick} onChange={onPickChange} label={t('audioTracks.sourceToAdd')}
+          options={sources.map(source => [source.id, source.label || source.id] as [string, string])} />
         <button type="button" className="btn btn-quiet btn-sm" onClick={add} disabled={!pick}>
           {t('audioTracks.addTrack')}
         </button>

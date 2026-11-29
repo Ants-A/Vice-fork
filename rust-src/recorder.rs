@@ -508,7 +508,7 @@ fn source_layout(rc: &RecordingConfig) -> (Vec<String>, bool) {
             (!parts.is_empty()).then(|| parts.join("|"))
         })
         .collect();
-    if !tracks.is_empty() && rc.capture_microphone {
+    if !rc.audio_tracks.is_empty() && rc.capture_microphone {
         let mic = mic_source(rc);
         if !tracks.iter().any(|t| t.split('|').any(|p| p == mic)) {
             tracks.push(mic);
@@ -772,6 +772,17 @@ fn select_backend(preference: &str, available: BackendAvailability) -> Result<&'
     }
 }
 
+fn select_recording_backend(rc: &RecordingConfig, available: BackendAvailability) -> Result<&'static str> {
+    let selected = select_backend(&rc.backend, available)?;
+    if selected == "wf-recorder" && rc.capture_audio && rc.capture_microphone
+        && rc.wf_microphone_strategy == "backend_fallback" && available.gsr
+    {
+        Ok("gsr")
+    } else {
+        Ok(selected)
+    }
+}
+
 pub struct Recorder {
     pub cfg: Config,
     pub display_override: Option<String>,
@@ -998,8 +1009,8 @@ impl Recorder {
         self.gsr_source = gsr_source(&self.cfg.recording.gsr_source)
             .await
             .map(str::to_owned);
-        let pref = select_backend(
-            &self.cfg.recording.backend,
+        let pref = select_recording_backend(
+            &self.cfg.recording,
             BackendAvailability {
                 gsr: self.gsr_source.is_some(),
                 wayland: wayland(),
@@ -1389,6 +1400,9 @@ impl Recorder {
             .context("session output path is missing")?;
         capture.stop().await?;
         verify_media(&path).await?;
+        if self.backend == "gpu-screen-recorder" {
+            apply_audio(&path, &self.cfg.recording).await;
+        }
         if self.cfg.recording.apply_watermark {
             apply_watermark(&path).await;
         }
@@ -1930,6 +1944,14 @@ async fn segment_command(
     path: &Path,
 ) -> Result<Vec<String>> {
     let rc = &cfg.recording;
+    if backend == "ffmpeg" && !rc.audio_tracks.is_empty() {
+        let mic = mic_source(rc);
+        let supported = rc.audio_tracks == ["default_output"]
+            || (rc.capture_microphone && rc.audio_tracks.len() == 2 && rc.audio_tracks[0] == "default_output" && rc.audio_tracks[1] == mic);
+        if !supported {
+            bail!("FFmpeg capture supports only the default device and microphone audio tracks; use GPU Screen Recorder for custom audio tracks");
+        }
+    }
     // Build an ordinary CPU command for auto FFmpeg capture; the shared policy
     // rewrites the complete graph with the probed GPU's actual device path.
     let encoder = if backend == "ffmpeg" && rc.encoder == "auto" {
@@ -2046,13 +2068,38 @@ async fn segment_command(
         } else {
             ""
         };
-        let graph = format!(
-            "[1:a]volume={}[desktop];[2:a]{mic}volume={}[mic];[desktop][mic]amix=inputs=2:normalize=0[audio]",
-            rc.desktop_volume.clamp(0., 2.),
-            rc.microphone_volume.clamp(0., 2.)
-        );
+        let separate = !rc.audio_tracks.is_empty();
+        let graph = if separate && !rc.audio_tracks_mix_first {
+            format!("[1:a]volume={}[device];[2:a]{mic}volume={}[microphone]", rc.desktop_volume.clamp(0., 2.), rc.microphone_volume.clamp(0., 2.))
+        } else if separate {
+            format!(
+                "[1:a]volume={},asplit=2[desktop][device];[2:a]{mic}volume={},asplit=2[mic][microphone];[desktop][mic]amix=inputs=2:normalize=0[audio]",
+                rc.desktop_volume.clamp(0., 2.),
+                rc.microphone_volume.clamp(0., 2.)
+            )
+        } else {
+            format!(
+                "[1:a]volume={}[desktop];[2:a]{mic}volume={}[mic];[desktop][mic]amix=inputs=2:normalize=0[audio]",
+                rc.desktop_volume.clamp(0., 2.),
+                rc.microphone_volume.clamp(0., 2.)
+            )
+        };
         cmd.extend(["-filter_complex".into(), graph]);
-        cmd.extend(strings(&["-map", "0:v:0", "-map", "[audio]"]));
+        cmd.extend(strings(&["-map", "0:v:0"]));
+        if !separate || rc.audio_tracks_mix_first {
+            cmd.extend(strings(&["-map", "[audio]"]));
+        }
+        if separate {
+            cmd.extend(strings(&["-map", "[device]", "-map", "[microphone]"]));
+            let titles: &[&str] = if rc.audio_tracks_mix_first { &["Mix", "Device", "Microphone"] } else { &["Device", "Microphone"] };
+            for (index, title) in titles.iter().enumerate() {
+                cmd.extend([
+                    format!("-metadata:s:a:{index}"),
+                    format!("handler_name={title}"),
+                ]);
+                cmd.extend([format!("-metadata:s:a:{index}"), format!("title={title}")]);
+            }
+        }
     } else if input_count == 1 {
         let volume = if rc.capture_microphone {
             rc.microphone_volume
@@ -2063,6 +2110,9 @@ async fn segment_command(
             cmd.extend(["-af".into(), format!("volume={}", volume.clamp(0., 2.))]);
         }
         cmd.extend(strings(&["-map", "0:v:0", "-map", "1:a:0"]));
+        let title = if rc.capture_microphone { "Microphone" } else { "Device" };
+        cmd.extend(["-metadata:s:a:0".into(), format!("handler_name={title}")]);
+        cmd.extend(["-metadata:s:a:0".into(), format!("title={title}")]);
     }
     if input_count > 0 {
         cmd.extend(strings(&["-c:a", "aac", "-b:a", "128k"]));
@@ -2105,9 +2155,6 @@ async fn apply_audio(path: &Path, rc: &RecordingConfig) {
                 }
             })
             .collect();
-        if volumes.iter().all(|v| (*v - 1.).abs() <= 0.01) {
-            return;
-        }
         let monitor = layout
             .iter()
             .skip(if mixed { 1 } else { 0 })
@@ -2187,6 +2234,25 @@ async fn apply_audio(path: &Path, rc: &RecordingConfig) {
         cmd.extend(["-map".into(), map]);
     }
     cmd.extend(strings(&["-c:v", "copy", "-c:a", "aac", "-b:a", "192k"]));
+    if separate {
+        let mic = mic_source(rc);
+        for (index, source) in layout.iter().enumerate() {
+            let title = if mixed && index == 0 {
+                "Mix"
+            } else if source == &mic {
+                "Microphone"
+            } else if source == "default_output" {
+                "Device"
+            } else {
+                source.as_str()
+            };
+            cmd.extend([format!("-metadata:s:a:{index}"), format!("title={title}")]);
+            cmd.extend([
+                format!("-metadata:s:a:{index}"),
+                format!("handler_name={title}"),
+            ]);
+        }
+    }
     if path.extension().is_some_and(|e| e == "mp4") {
         cmd.extend(strings(&["-movflags", "+faststart"]));
     }
@@ -2714,6 +2780,16 @@ while :; do sleep 0.1 & wait $!; done
         assert!(simple * 10 < bounded, "simple={simple}, limited={bounded}");
     }
     #[test]
+    fn wf_both_audio_choice_uses_gsr_when_available() {
+        let available = BackendAvailability { gsr: true, wayland: true, x11: false, wf: true, ffmpeg: true };
+        let mut rc = RecordingConfig { backend: "wf-recorder".into(), wf_microphone_strategy: "backend_fallback".into(), ..RecordingConfig::default() };
+        assert_eq!(select_recording_backend(&rc, available).unwrap(), "gsr");
+        rc.wf_microphone_strategy = "mic_only".into();
+        assert_eq!(select_recording_backend(&rc, available).unwrap(), "wf-recorder");
+        rc.wf_microphone_strategy = "backend_fallback".into();
+        assert_eq!(select_recording_backend(&rc, BackendAvailability { gsr: false, ..available }).unwrap(), "wf-recorder");
+    }
+    #[test]
     fn auto_backend_fallback_matches_session_and_preserves_explicit_selection() {
         let wayland = BackendAvailability {
             gsr: false,
@@ -2835,6 +2911,42 @@ while :; do sleep 0.1 & wait $!; done
             ),
             strings(&["-k", "hevc"])
         );
+    }
+    #[test]
+    fn default_audio_layout_has_mix_and_independent_sources() {
+        let rc = RecordingConfig::default();
+        assert_eq!(
+            source_layout(&rc),
+            (
+                vec![
+                    "default_output|default_input".into(),
+                    "default_output".into(),
+                    "default_input".into()
+                ],
+                true
+            )
+        );
+    }
+    #[tokio::test]
+    async fn ffmpeg_audio_respects_mix_and_rejects_custom_tracks() {
+        let mut cfg = Config::default();
+        cfg.recording.encoder = "libx264".into();
+        cfg.recording.audio_tracks_mix_first = false;
+        let cmd = segment_command(&cfg, None, "ffmpeg", Path::new("/tmp/vice-audio-test.mp4")).await.unwrap();
+        assert!(cmd.iter().any(|s| s == "handler_name=Device"));
+        assert!(cmd.iter().any(|s| s == "handler_name=Microphone"));
+        assert!(!cmd.iter().any(|s| s == "handler_name=Mix" || s == "[audio]"));
+        cfg.recording.audio_tracks_mix_first = true;
+        let cmd = segment_command(&cfg, None, "ffmpeg", Path::new("/tmp/vice-audio-test.mp4")).await.unwrap();
+        assert!(cmd.iter().any(|s| s == "handler_name=Mix"));
+        cfg.recording.audio_tracks = vec!["app:Discord".into()];
+        assert!(segment_command(&cfg, None, "ffmpeg", Path::new("/tmp/vice-audio-test.mp4")).await.is_err());
+    }
+    #[test]
+    fn microphone_only_keeps_a_separate_source() {
+        let rc = RecordingConfig { capture_audio: false, ..Default::default() };
+        assert_eq!(source_layout(&rc), (vec!["default_input".into()], false));
+        assert_eq!(gsr_audio_args(&rc, true), strings(&["-a", "default_input"]));
     }
     #[test]
     fn audio_toggle_preserves_microphone_and_deduplicates_mix() {
@@ -3051,12 +3163,15 @@ while :; do sleep 0.1 & wait $!; done
         assert_eq!((trimmed.width, trimmed.height), (160, 90));
         let mut rc = RecordingConfig {
             audio_tracks: vec!["default_output".into(), "default_input".into()],
+            audio_tracks_mix_first: false,
             ..Default::default()
         };
         rc.audio_track_volumes.insert("default_input".into(), 0.25);
         apply_audio(&path, &rc).await;
         let leveled = crate::media::probe_media(&path).await.unwrap();
         assert_eq!(leveled.audio_streams, 2);
+        assert_eq!(leveled.audio_tracks[0]["title"], "Device");
+        assert_eq!(leveled.audio_tracks[1]["title"], "Microphone");
         assert_eq!((leveled.width, leveled.height), (160, 90));
         std::fs::remove_dir_all(dir).unwrap();
     }

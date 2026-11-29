@@ -22,6 +22,7 @@ import {IconClose, IconExpand} from './Icons';
 import {ContextMenu} from './ContextMenu';
 import {usePlaylistToggleItems} from '../state/playlistItems';
 import {KeyOverlay} from './KeyOverlay';
+import {ViewerAudioSources} from './ViewerAudioSources';
 import type {KeyInterval} from '../lib/keyLayout';
 import {InlineRename} from './InlineRename';
 import {t, tNode} from '../lib/i18n';
@@ -65,7 +66,9 @@ const MUTED_KEY = 'vice-muted';
 
 function storedVolume(): number {
   try {
-    const raw = Number(localStorage.getItem(VOLUME_KEY));
+    const saved = localStorage.getItem(VOLUME_KEY);
+    if (saved === null) return 1;
+    const raw = Number(saved);
     return Number.isFinite(raw) && raw >= 0 && raw <= 1 ? raw : 1;
   } catch {
     return 1;
@@ -168,6 +171,7 @@ export function Viewer(props: ViewerProps) {
   const [renamingTitle, setRenamingTitle] = useState(false);
   const [volume, setVolume] = useState(storedVolume);
   const [muted, setMuted] = useState(storedMuted);
+  const [sourceAudioReady, setSourceAudioReady] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [idle, setIdle] = useState(false);
   const [grabbing, setGrabbing] = useState(false);
@@ -211,7 +215,7 @@ export function Viewer(props: ViewerProps) {
     }
     video.pause();
     video.volume = volume;
-    video.muted = muted;
+    video.muted = muted || sourceAudioReady;
     video.src = src;
     video.load();
     setPosition({current: 0, duration: clip.duration ?? 0});
@@ -253,7 +257,7 @@ export function Viewer(props: ViewerProps) {
     const video = videoRef.current;
     if (!video) return;
     video.volume = volume;
-    video.muted = muted;
+    video.muted = muted || sourceAudioReady;
   });
 
   // Expanding is a layout change inside the Vice window, not the Fullscreen
@@ -769,6 +773,8 @@ export function Viewer(props: ViewerProps) {
               ))}
             </div>
 
+            <ViewerAudioSources clip={clip} videoRef={videoRef} active={open && !trimOpen} volume={volume} muted={muted} onReadyChange={setSourceAudioReady} />
+            <div hidden>
             <div className="viewer-hl-head">
               <span className="eyebrow">{t('viewer.highlightsHeading')}</span>
               <button type="button" className="btn btn-quiet btn-sm" onClick={() => void addHighlight()}>
@@ -841,6 +847,7 @@ export function Viewer(props: ViewerProps) {
               )}
             </div>
 
+            </div>
             <footer className="viewer-foot">
               <span className="viewer-shortcuts mono">
                 {t('viewer.shortcuts')}

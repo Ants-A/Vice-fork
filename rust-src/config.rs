@@ -23,13 +23,13 @@ section!(RecordingConfig {
     window_capture: bool = false, resolution: Option<String> = None,
     encoder: String = "auto".into(), video_codec: String = "hevc".into(), crf: i64 = 23, bitrate_mbps: i64 = 40, bitrate_mode: String = "range".into(), bitrate_min_mbps: i64 = 20, bitrate_max_mbps: i64 = 50, color_depth: String = "8".into(),
     backend: String = "auto".into(), capture_audio: bool = true,
-    desktop_volume: f64 = 1., microphone_volume: f64 = 1., capture_microphone: bool = false,
+    desktop_volume: f64 = 1., microphone_volume: f64 = 1., capture_microphone: bool = true,
     microphone_source: String = "default_input".into(), microphone_mono: bool = false,
     wf_microphone_strategy: String = "prompt".into(), apply_watermark: bool = false,
     audio_sink: String = "default".into(), gsr_args: String = String::new(),
     gsr_source: String = "auto".into(), gsr_audio_source: String = "default_output".into(),
     gsr_replay_storage: String = "auto".into(), container: String = "mp4".into(),
-    audio_tracks: Vec<String> = vec![], audio_tracks_mix_first: bool = false,
+    audio_tracks: Vec<String> = vec!["default_output".into()], audio_tracks_mix_first: bool = true,
     audio_track_volumes: BTreeMap<String, f64> = BTreeMap::new()
 });
 section!(HotkeyClipPreset {
@@ -403,6 +403,14 @@ mod tests {
         assert_eq!(cfg.recording.color_depth, "8");
         assert_eq!(cfg.overlay.keys_scale, 3.);
         assert_eq!(cfg.hotkeys.clip, "KEY_F9");
+    }
+    #[test]
+    fn microphone_is_enabled_by_default_but_explicit_choice_is_preserved() {
+        assert!(Config::default().recording.capture_microphone);
+        let missing: Config = toml::from_str("[recording]\n").unwrap();
+        assert!(missing.recording.capture_microphone);
+        let disabled: Config = toml::from_str("[recording]\ncapture_microphone=false\n").unwrap();
+        assert!(!disabled.recording.capture_microphone);
     }
     #[test]
     fn recording_codec_defaults_migrates_and_persists_compatibility() {

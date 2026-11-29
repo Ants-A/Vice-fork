@@ -1,5 +1,5 @@
 import {PlaylistMark} from '../components/PlaylistMark';
-import {useMemo, useState} from 'react';
+import {useEffect, useMemo, useState} from 'react';
 
 import {useStore} from '../state/store';
 import {useClipActions} from '../state/clipActions';
@@ -61,6 +61,12 @@ export function Home() {
   const clipDuration = (config?.recording?.clip_duration as number | undefined) ?? 20;
   const captureAudio = config?.recording?.capture_audio !== false;
   const captureMic = Boolean(config?.recording?.capture_microphone);
+  const wfNeedsChoice = captureMic && captureAudio &&
+    (config?.recording?.wf_microphone_strategy ?? 'prompt') === 'prompt' &&
+    Boolean(status.recorder_error?.includes('wf-recorder cannot mix desktop audio and microphone'));
+  useEffect(() => {
+    if (wfNeedsChoice) setWfMicPrompt(true);
+  }, [wfNeedsChoice]);
   const tunnelOn = Boolean(config?.sharing?.cloudflare_tunnel);
   const gameCapture = Boolean(config?.recording?.window_capture);
   const gameCaptureBlock = gameCaptureBlocked(status);

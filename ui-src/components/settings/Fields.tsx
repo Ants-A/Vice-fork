@@ -1,4 +1,5 @@
-import {useId, useState, type ReactNode} from 'react';
+import {useEffect, useId, useRef, useState, type ReactNode} from 'react';
+import {createPortal} from 'react-dom';
 import {t} from '../../lib/i18n';
 
 /**
@@ -86,31 +87,81 @@ export function Select({
   label: string;
 }) {
   const grouped = options.length > 0 && !Array.isArray(options[0]);
+  const groups = grouped
+    ? options as Array<{group: string; options: Array<[string, string]>}>
+    : [{group: '', options: options as Array<[string, string]>}];
+  const flat = groups.flatMap(group => group.options);
+  const [open, setOpen] = useState(false);
+  const [active, setActive] = useState(0);
+  const [position, setPosition] = useState({left: 0, top: 0, width: 0, maxHeight: 240});
+  const trigger = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  const id = useId();
+  useEffect(() => {
+    if (!open) return;
+    const close = (event: MouseEvent) => {
+      if (!trigger.current?.contains(event.target as Node) && !menu.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const dismiss = (event: Event) => { if (!menu.current?.contains(event.target as Node)) setOpen(false); };
+    document.addEventListener('mousedown', close);
+    window.addEventListener('resize', dismiss);
+    document.addEventListener('scroll', dismiss, true);
+    return () => {
+      document.removeEventListener('mousedown', close);
+      window.removeEventListener('resize', dismiss);
+      document.removeEventListener('scroll', dismiss, true);
+    };
+  }, [open]);
+  useEffect(() => {
+    if (open) document.getElementById(`${id}-${active}`)?.scrollIntoView({block: 'nearest'});
+  }, [open, active, id]);
+  const show = () => {
+    const rect = trigger.current?.getBoundingClientRect();
+    if (!rect) return;
+    const below = window.innerHeight - rect.bottom - 8;
+    const height = Math.min(280, Math.max(below, rect.top - 8));
+    setPosition({left: rect.left, top: below >= 180 ? rect.bottom + 4 : Math.max(8, rect.top - height - 4), width: rect.width, maxHeight: below >= 180 ? Math.min(280, below - 4) : height});
+    setActive(Math.max(0, flat.findIndex(([v]) => v === value)));
+    setOpen(true);
+  };
+  const choose = (index: number) => {
+    if (flat[index]) onChange(flat[index][0]);
+    setOpen(false);
+    trigger.current?.focus();
+  };
+  let offset = 0;
   return (
     <div className="select-wrap">
-      <select
-        className="select"
-        value={value}
-        aria-label={label}
-        disabled={disabled}
-        onChange={e => onChange(e.target.value)}>
-        {grouped
-          ? (options as Array<{group: string; options: Array<[string, string]>}>).map(g => (
-              <optgroup key={g.group} label={g.group}>
-                {g.options.map(([v, text]) => (
-                  <option key={v} value={v}>
-                    {text}
-                  </option>
-                ))}
-              </optgroup>
-            ))
-          : (options as Array<[string, string]>).map(([v, text]) => (
-              <option key={v} value={v}>
-                {text}
-              </option>
-            ))}
-      </select>
-      <Chevron />
+      <button ref={trigger} type="button" role="combobox" className="select select-trigger" aria-label={label}
+        aria-haspopup="listbox" aria-expanded={open} aria-controls={open ? id : undefined}
+        aria-activedescendant={open ? `${id}-${active}` : undefined} disabled={disabled}
+        onClick={() => open ? setOpen(false) : show()}
+        onKeyDown={e => {
+          if (e.key === 'Tab' && open) setOpen(false);
+          if (e.key === 'Escape' && open) { e.preventDefault(); e.stopPropagation(); setOpen(false); }
+          else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            if (!open) show();
+            else setActive(i => Math.max(0, Math.min(flat.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1))));
+          } else if (open && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); choose(active); }
+          else if (open && e.key === 'Home') { e.preventDefault(); setActive(0); }
+          else if (open && e.key === 'End') { e.preventDefault(); setActive(flat.length - 1); }
+        }}>
+        <span>{flat.find(([v]) => v === value)?.[1] ?? value}</span><Chevron />
+      </button>
+      {open ? createPortal(<div ref={menu} id={id} role="listbox" aria-label={label} className="select-menu"
+        style={{left: position.left, top: position.top, width: position.width, maxHeight: position.maxHeight}}
+        onScroll={e => e.stopPropagation()}>
+        {groups.map((group, groupIndex) => {
+          const start = offset; offset += group.options.length;
+          return <div key={groupIndex} role={group.group ? 'group' : 'presentation'} aria-label={group.group || undefined}>
+            {group.group ? <div className="select-group">{group.group}</div> : null}
+            {group.options.map(([v, text], i) => <div key={`${v}-${i}`} id={`${id}-${start + i}`} role="option"
+              aria-selected={v === value} className="select-option" data-active={active === start + i || undefined}
+              onMouseMove={() => setActive(start + i)} onClick={() => choose(start + i)}>{text}</div>)}
+          </div>;
+        })}
+      </div>, document.body) : null}
     </div>
   );
 }

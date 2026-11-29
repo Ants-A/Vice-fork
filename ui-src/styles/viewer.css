@@ -1227,3 +1227,9 @@ kbd {
   margin-top: 5px;
   accent-color: var(--color-accent);
 }
+
+.viewer-sources { padding: 18px 0 14px; display: grid; gap: 10px; }
+.viewer-source { display: grid; grid-template-columns: minmax(100px, 1fr) minmax(100px, 2fr) 52px; align-items: center; gap: 16px; padding: 12px 14px; border: 1px solid var(--border, #383838); border-radius: 10px; background: rgba(255,255,255,.035); }
+.viewer-source-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.viewer-source input { width: 100%; accent-color: var(--color-accent); }
+.viewer-source .mono { text-align: right; }

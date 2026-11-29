@@ -305,6 +305,39 @@ select option {
   pointer-events: none;
 }
 
+.select-trigger {
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.select-menu {
+  position: fixed;
+  z-index: 10000;
+  overflow-y: auto;
+  padding: 5px;
+  border: 1px solid var(--vice-outline);
+  border-radius: var(--radius-inner);
+  background: var(--recessed);
+  color: var(--color-text-primary);
+  box-shadow: 0 12px 32px #0008;
+  font-size: 13px;
+}
+.select-group {
+  padding: 8px 10px 4px;
+  color: var(--color-text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+}
+.select-option {
+  padding: 8px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.select-option[data-active] { background: var(--vice-outline); }
+.select-option[aria-selected='true'] { color: var(--color-accent); font-weight: 600; }
+
 /* ── slider ─────────────────────────────────────────────────────── */
 
 .bitrate-range { width: 100%; }
