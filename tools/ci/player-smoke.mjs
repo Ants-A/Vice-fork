@@ -760,6 +760,8 @@ esac
     await cdp.evaluate(`document.querySelector('.viewer-head .modal-close')?.click()`);
     await cdp.evaluate(`Array.from(document.querySelectorAll('.nav-item')).find(b=>b.querySelector('span')?.textContent==='Settings').click()`);
     await until(() => cdp.evaluate(`Boolean(document.querySelector('[role=combobox][aria-label="Recording bitrate"]'))`), 'bitrate setting was not rendered');
+    const chevronAlignment = await cdp.evaluate(`{const button=document.querySelector('[role=combobox][aria-label="Recording bitrate"]');const b=button.getBoundingClientRect(),c=button.querySelector('.select-chevron').getBoundingClientRect();({vertical:Math.abs((b.top+b.bottom-c.top-c.bottom)/2),right:b.right-c.right})}`);
+    assert(chevronAlignment.vertical < 1 && chevronAlignment.right >= 8 && chevronAlignment.right <= 15, `dropdown chevron is misaligned: ${JSON.stringify(chevronAlignment)}`);
     await cdp.evaluate(`document.querySelector('[role=combobox][aria-label="Recording bitrate"]').click()`);
     const menuBackgrounds = await cdp.evaluate(`{const root=document.documentElement,old=root.dataset.appearance;root.dataset.appearance='dark';const dark=getComputedStyle(document.querySelector('.select-menu')).backgroundColor;root.dataset.appearance='light';const light=getComputedStyle(document.querySelector('.select-menu')).backgroundColor;root.dataset.appearance=old;({dark,light})}`);
     assert.equal(menuBackgrounds.dark, 'rgb(11, 13, 17)', 'dark dropdown background');

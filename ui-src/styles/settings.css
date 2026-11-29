@@ -301,6 +301,8 @@ select option {
 .select-chevron {
   position: absolute;
   right: 11px;
+  top: 50%;
+  transform: translateY(-50%);
   color: var(--color-text-secondary);
   pointer-events: none;
 }
