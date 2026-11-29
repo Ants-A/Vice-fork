@@ -93,7 +93,8 @@ export function Select({
   const flat = groups.flatMap(group => group.options);
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
-  const [position, setPosition] = useState({left: 0, top: 0, width: 0, maxHeight: 240});
+  const [position, setPosition] = useState({left: 0, top: 0, bottom: 0, above: false, width: 0, maxHeight: 240});
+  const search = useRef({text: '', time: 0});
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
   const id = useId();
@@ -113,14 +114,19 @@ export function Select({
     };
   }, [open]);
   useEffect(() => {
-    if (open) document.getElementById(`${id}-${active}`)?.scrollIntoView({block: 'nearest'});
+    if (!open || !menu.current) return;
+    const option = document.getElementById(`${id}-${active}`);
+    if (!option) return;
+    const item = option.getBoundingClientRect(), list = menu.current.getBoundingClientRect();
+    if (item.top < list.top) menu.current.scrollTop -= list.top - item.top;
+    else if (item.bottom > list.bottom) menu.current.scrollTop += item.bottom - list.bottom;
   }, [open, active, id]);
   const show = () => {
     const rect = trigger.current?.getBoundingClientRect();
     if (!rect) return;
     const below = window.innerHeight - rect.bottom - 8;
     const height = Math.min(280, Math.max(below, rect.top - 8));
-    setPosition({left: rect.left, top: below >= 180 ? rect.bottom + 4 : Math.max(8, rect.top - height - 4), width: rect.width, maxHeight: below >= 180 ? Math.min(280, below - 4) : height});
+    setPosition({left: rect.left, top: rect.bottom + 4, bottom: window.innerHeight - rect.top + 4, above: below < 180 && rect.top > below, width: rect.width, maxHeight: below >= 180 || rect.top <= below ? Math.max(40, Math.min(280, below - 4)) : height});
     setActive(Math.max(0, flat.findIndex(([v]) => v === value)));
     setOpen(true);
   };
@@ -146,11 +152,19 @@ export function Select({
           } else if (open && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); choose(active); }
           else if (open && e.key === 'Home') { e.preventDefault(); setActive(0); }
           else if (open && e.key === 'End') { e.preventDefault(); setActive(flat.length - 1); }
+          else if (e.key.length === 1 && e.key !== ' ' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            e.preventDefault();
+            const now = Date.now();
+            search.current.text = (now - search.current.time < 700 ? search.current.text : '') + e.key.toLocaleLowerCase();
+            search.current.time = now;
+            const index = flat.findIndex(([, text]) => text.toLocaleLowerCase().startsWith(search.current.text));
+            if (index >= 0) { if (!open) show(); setActive(index); }
+          }
         }}>
         <span>{flat.find(([v]) => v === value)?.[1] ?? value}</span><Chevron />
       </button>
       {open ? createPortal(<div ref={menu} id={id} role="listbox" aria-label={label} className="select-menu"
-        style={{left: position.left, top: position.top, width: position.width, maxHeight: position.maxHeight}}
+        style={{left: position.left, top: position.above ? undefined : position.top, bottom: position.above ? position.bottom : undefined, width: position.width, maxHeight: position.maxHeight}}
         onScroll={e => e.stopPropagation()}>
         {groups.map((group, groupIndex) => {
           const start = offset; offset += group.options.length;

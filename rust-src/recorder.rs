@@ -2062,26 +2062,28 @@ async fn segment_command(
         }
     }
     cmd.extend(flags);
+    let separate = !rc.audio_tracks.is_empty();
+    let device_volume = if separate { rc.audio_track_volumes.get("default_output").copied().unwrap_or(1.) } else { rc.desktop_volume }.clamp(0., 2.);
+    let mic_volume = if separate { rc.audio_track_volumes.get(&mic_source(rc)).copied().unwrap_or(rc.microphone_volume) } else { rc.microphone_volume }.clamp(0., 2.);
     if input_count == 2 {
         let mic = if rc.microphone_mono {
             "pan=mono|c0=0.5*c0+0.5*c1,"
         } else {
             ""
         };
-        let separate = !rc.audio_tracks.is_empty();
         let graph = if separate && !rc.audio_tracks_mix_first {
-            format!("[1:a]volume={}[device];[2:a]{mic}volume={}[microphone]", rc.desktop_volume.clamp(0., 2.), rc.microphone_volume.clamp(0., 2.))
+            format!("[1:a]volume={}[device];[2:a]{mic}volume={}[microphone]", device_volume, mic_volume)
         } else if separate {
             format!(
                 "[1:a]volume={},asplit=2[desktop][device];[2:a]{mic}volume={},asplit=2[mic][microphone];[desktop][mic]amix=inputs=2:normalize=0[audio]",
-                rc.desktop_volume.clamp(0., 2.),
-                rc.microphone_volume.clamp(0., 2.)
+                device_volume,
+                mic_volume
             )
         } else {
             format!(
                 "[1:a]volume={}[desktop];[2:a]{mic}volume={}[mic];[desktop][mic]amix=inputs=2:normalize=0[audio]",
-                rc.desktop_volume.clamp(0., 2.),
-                rc.microphone_volume.clamp(0., 2.)
+                device_volume,
+                mic_volume
             )
         };
         cmd.extend(["-filter_complex".into(), graph]);
@@ -2102,12 +2104,14 @@ async fn segment_command(
         }
     } else if input_count == 1 {
         let volume = if rc.capture_microphone {
-            rc.microphone_volume
+            mic_volume
         } else {
-            rc.desktop_volume
+            device_volume
         };
-        if (volume - 1.).abs() > 0.01 {
-            cmd.extend(["-af".into(), format!("volume={}", volume.clamp(0., 2.))]);
+        if rc.capture_microphone && rc.microphone_mono {
+            cmd.extend(["-af".into(), format!("pan=mono|c0=0.5*c0+0.5*c1,volume={volume}")]);
+        } else if (volume - 1.).abs() > 0.01 {
+            cmd.extend(["-af".into(), format!("volume={volume}")]);
         }
         cmd.extend(strings(&["-map", "0:v:0", "-map", "1:a:0"]));
         let title = if rc.capture_microphone { "Microphone" } else { "Device" };
@@ -2932,7 +2936,10 @@ while :; do sleep 0.1 & wait $!; done
         let mut cfg = Config::default();
         cfg.recording.encoder = "libx264".into();
         cfg.recording.audio_tracks_mix_first = false;
+        cfg.recording.audio_track_volumes.insert("default_output".into(), 0.5);
+        cfg.recording.audio_track_volumes.insert("default_input".into(), 1.5);
         let cmd = segment_command(&cfg, None, "ffmpeg", Path::new("/tmp/vice-audio-test.mp4")).await.unwrap();
+        assert!(cmd.iter().any(|s| s.contains("volume=0.5[device]") && s.contains("volume=1.5[microphone]")));
         assert!(cmd.iter().any(|s| s == "handler_name=Device"));
         assert!(cmd.iter().any(|s| s == "handler_name=Microphone"));
         assert!(!cmd.iter().any(|s| s == "handler_name=Mix" || s == "[audio]"));
