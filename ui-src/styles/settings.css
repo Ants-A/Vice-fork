@@ -318,11 +318,12 @@ select option {
   padding: 5px;
   border: 1px solid var(--vice-outline);
   border-radius: var(--radius-inner);
-  background: var(--recessed);
+  background: #0b0d11;
   color: var(--color-text-primary);
   box-shadow: 0 12px 32px #0008;
   font-size: 13px;
 }
+[data-appearance='light'] .select-menu { background: #e5e6e9; }
 .select-group {
   padding: 8px 10px 4px;
   color: var(--color-text-secondary);

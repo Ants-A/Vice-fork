@@ -761,6 +761,9 @@ esac
     await cdp.evaluate(`Array.from(document.querySelectorAll('.nav-item')).find(b=>b.querySelector('span')?.textContent==='Settings').click()`);
     await until(() => cdp.evaluate(`Boolean(document.querySelector('[role=combobox][aria-label="Recording bitrate"]'))`), 'bitrate setting was not rendered');
     await cdp.evaluate(`document.querySelector('[role=combobox][aria-label="Recording bitrate"]').click()`);
+    const menuBackgrounds = await cdp.evaluate(`{const root=document.documentElement,old=root.dataset.appearance;root.dataset.appearance='dark';const dark=getComputedStyle(document.querySelector('.select-menu')).backgroundColor;root.dataset.appearance='light';const light=getComputedStyle(document.querySelector('.select-menu')).backgroundColor;root.dataset.appearance=old;({dark,light})}`);
+    assert.equal(menuBackgrounds.dark, 'rgb(11, 13, 17)', 'dark dropdown background');
+    assert.equal(menuBackgrounds.light, 'rgb(229, 230, 233)', 'light dropdown background');
     await cdp.evaluate(`Array.from(document.querySelectorAll('[role=option]')).find(o=>o.textContent==='Quality-based').click()`);
     await until(() => cdp.evaluate(`Boolean(document.querySelector('.bitrate-range-track'))`), 'range bar missing');
     await cdp.evaluate(`document.querySelector('.bitrate-range-track').scrollIntoView({block:'center'})`);

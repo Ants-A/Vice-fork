@@ -175,7 +175,7 @@ export function Select({
               onMouseMove={() => setActive(start + i)} onClick={() => choose(start + i)}>{text}</div>)}
           </div>;
         })}
-      </div>, document.body) : null}
+      </div>, trigger.current?.closest('.scrim, .vice-app') ?? document.body) : null}
     </div>
   );
 }
