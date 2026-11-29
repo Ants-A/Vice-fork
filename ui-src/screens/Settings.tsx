@@ -180,6 +180,12 @@ export function Settings() {
     return () => scroller.removeEventListener('scroll', onScroll);
   }, [draft]);
 
+  useEffect(() => {
+    if (!draft || state.settingsTarget !== 'audio') return;
+    sectionRefs.current.get('audio')?.scrollIntoView({block: 'start'});
+    setSection('audio');
+  }, [Boolean(draft), state.settingsTarget]);
+
   const goTo = (id: SectionId) => {
     setSection(id);
     scrollingTo.current = id;

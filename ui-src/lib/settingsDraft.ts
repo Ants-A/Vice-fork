@@ -147,7 +147,7 @@ export function draftFromConfig(config: Config): Draft {
     hardwareDecode: ui.hardware_video_decode !== false,
 
     captureAudio: r.capture_audio !== false,
-    captureMic: Boolean(r.capture_microphone),
+    captureMic: r.capture_microphone !== false,
     desktopSource: str(r.gsr_audio_source, 'default_output'),
     micSource: str(r.microphone_source, 'default_input'),
     micMono: Boolean(r.microphone_mono),

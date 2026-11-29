@@ -328,6 +328,8 @@
     "audioUnavailable": "Individual audio controls are unavailable. Playing the original audio.",
     "audioLoading": "Preparing audio controls…",
     "soundSources": "Sound sources",
+    "singleAudioHelp": "This recording has one audio track. For separate sources in future recordings, enable desktop audio and microphone capture in Settings → Audio, then add Default output under Separate audio tracks and save.",
+    "openAudioSettings": "Open settings",
     "noAudioTracks": "No audio tracks available",
     "audioDevice": "Device",
     "audioMicrophone": "Microphone",

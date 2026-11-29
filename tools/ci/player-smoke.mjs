@@ -276,6 +276,13 @@ esac
   viewerOpened=true;
   const openedAt = Date.now();
   await cdp.evaluate(`document.querySelector('.clip-card .clip-thumb').click()`);
+  if (process.env.VICE_SMOKE_AUDIO_GUIDE === '1') {
+    await until(() => cdp.evaluate(`Boolean(document.querySelector('.viewer-source-help button'))`), 'single-track guidance did not appear');
+    await cdp.evaluate(`document.querySelector('.viewer-source-help button').click()`);
+    await until(() => cdp.evaluate(`Boolean(document.querySelector('#settings-audio') && document.querySelector('.settings-rail button[aria-current="true"]')?.textContent.includes('Audio'))`), 'guidance did not open Audio settings');
+    assert(await cdp.evaluate(`{const card=document.querySelector('#settings-audio').getBoundingClientRect();const body=document.querySelector('.settings-body').getBoundingClientRect();card.top>=body.top-5&&card.top<body.bottom}`), 'Audio settings did not scroll into view');
+    throw new Error('AUDIO_GUIDE_SMOKE_PASSED');
+  }
   if (process.env.VICE_SMOKE_MEDIA_DELAY === '1') {
     await until(() => cdp.evaluate(`document.querySelector('.viewer-timebadge')?.textContent.includes('Buffering video')`), 'slow playback did not show its loading status', 2500);
     assert(await cdp.evaluate(`!document.querySelector('.viewer-head .modal-close').disabled`), 'loading must leave the close control usable');
@@ -845,6 +852,9 @@ esac
   }
   }
 } catch (error) {
+  if (error.message === 'AUDIO_GUIDE_SMOKE_PASSED') {
+    console.log('Single-track guidance opens Audio settings.');
+  } else {
   console.error(error);
   if (cdp) { try { console.error('Page state:', await cdp.evaluate(`({url:location.href,visibility:document.visibilityState,seekEvents:window.__viceSmoke?.seekEvents,thumbnail:document.querySelector('.clip-card')?.getBoundingClientRect().toJSON(),body:document.body.innerText.slice(0,3000),videos:Array.from(document.querySelectorAll('video')).map(v=>({src:v.currentSrc,width:v.videoWidth,duration:v.duration,currentTime:v.currentTime,paused:v.paused,seeking:v.seeking,readyState:v.readyState,error:v.error&&{code:v.error.code,message:v.error.message}}))})`)); } catch {} }
   console.error('Daemon log:', daemonLog.slice(-5000));
@@ -852,6 +862,7 @@ esac
   console.error('Browser activity:', JSON.stringify(activity));
   console.error('Browser exceptions:', JSON.stringify(diagnostics));
   process.exitCode = 1;
+  }
 } finally {
   cdp?.close();
   await stop(browser);

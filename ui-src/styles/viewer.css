@@ -1233,3 +1233,6 @@ kbd {
 .viewer-source-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .viewer-source input { width: 100%; accent-color: var(--color-accent); }
 .viewer-source .mono { text-align: right; }
+.viewer-source-help { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.viewer-source-help p { margin: 0; opacity: .75; line-height: 1.5; }
+.viewer-source-help button { flex-shrink: 0; }

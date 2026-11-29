@@ -41,6 +41,7 @@ export interface ViewerProps {
   onHighlightsChange: (next: Highlight[]) => void;
   onSelect: (slug: string) => void;
   onClose: () => void;
+  onAudioSettings: () => void;
   onTrim: (clip: Clip) => void;
   /** True while the trim modal is open over the viewer or the player bar. */
   trimOpen: boolean;
@@ -773,7 +774,7 @@ export function Viewer(props: ViewerProps) {
               ))}
             </div>
 
-            <ViewerAudioSources clip={clip} videoRef={videoRef} active={open && !trimOpen} volume={volume} muted={muted} onReadyChange={setSourceAudioReady} />
+            <ViewerAudioSources clip={clip} videoRef={videoRef} active={open && !trimOpen} volume={volume} muted={muted} onReadyChange={setSourceAudioReady} onAudioSettings={props.onAudioSettings} />
             <div hidden>
             <div className="viewer-hl-head">
               <span className="eyebrow">{t('viewer.highlightsHeading')}</span>

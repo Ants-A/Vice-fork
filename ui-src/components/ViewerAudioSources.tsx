@@ -3,8 +3,8 @@ import type {Clip} from '../lib/types';
 import {t} from '../lib/i18n';
 
 /** Independent decoded streams follow the video clock; GainNode permits amplification above 100%. */
-export function ViewerAudioSources({clip, videoRef, active, volume, muted, onReadyChange}: {
-  clip: Clip | null; videoRef: RefObject<HTMLVideoElement | null>; active: boolean; volume: number; muted: boolean; onReadyChange: (ready: boolean) => void;
+export function ViewerAudioSources({clip, videoRef, active, volume, muted, onReadyChange, onAudioSettings}: {
+  clip: Clip | null; videoRef: RefObject<HTMLVideoElement | null>; active: boolean; volume: number; muted: boolean; onReadyChange: (ready: boolean) => void; onAudioSettings: () => void;
 }) {
   const tracks = useMemo(() => {
     const all = clip?.audio_tracks ?? [];
@@ -95,6 +95,10 @@ export function ViewerAudioSources({clip, videoRef, active, volume, muted, onRea
   return <section className="viewer-sources" aria-label={t('viewer.soundSources')}>
     <span className="eyebrow">{t('viewer.soundSources')}</span>
     {tracks.length > 0 && status !== 'ready' ? <p role="status">{t(status === 'failed' ? 'viewer.audioUnavailable' : 'viewer.audioLoading')}</p> : null}
+    {tracks.length === 1 && !clip?.metadata_pending ? <div className="viewer-source-help">
+      <p>{t('viewer.singleAudioHelp')}</p>
+      <button type="button" className="btn btn-quiet btn-sm" onClick={onAudioSettings}>{t('viewer.openAudioSettings')}</button>
+    </div> : null}
     {tracks.length === 0 ? <p>{t('viewer.noAudioTracks')}</p> : tracks.map(track => <label className="viewer-source" key={track.index}>
       <span className="viewer-source-name">{track.label}</span>
       <input type="range" disabled={status !== 'ready'} min="0" max="400" step="1" value={levels[track.index] ?? 100}

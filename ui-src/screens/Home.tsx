@@ -60,7 +60,7 @@ export function Home() {
 
   const clipDuration = (config?.recording?.clip_duration as number | undefined) ?? 20;
   const captureAudio = config?.recording?.capture_audio !== false;
-  const captureMic = Boolean(config?.recording?.capture_microphone);
+  const captureMic = Boolean(config) && config?.recording?.capture_microphone !== false;
   const wfNeedsChoice = captureMic && captureAudio &&
     (config?.recording?.wf_microphone_strategy ?? 'prompt') === 'prompt' &&
     Boolean(status.recorder_error?.includes('wf-recorder cannot mix desktop audio and microphone'));

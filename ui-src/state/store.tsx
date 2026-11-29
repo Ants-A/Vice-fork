@@ -71,6 +71,7 @@ interface State {
   /** Slugs that arrived this session, for the "new" treatment in the grid. */
   recentNew: string[];
   view: ViewName;
+  settingsTarget: 'audio' | null;
   currentPlaylistId: string | null;
   searchQuery: string;
   accent: AccentChoice;
@@ -115,6 +116,7 @@ const initialState: State = {
   update: null,
   recentNew: [],
   view: 'home',
+  settingsTarget: null,
   currentPlaylistId: null,
   searchQuery: '',
   accent: DEFAULT_ACCENT,
@@ -137,7 +139,7 @@ type Action =
     }
   | {type: 'loadFailed'; error: string}
   | {type: 'ws'; msg: WsMessage}
-  | {type: 'setView'; view: ViewName; playlistId?: string | null}
+  | {type: 'setView'; view: ViewName; playlistId?: string | null; settingsTarget?: 'audio'}
   | {type: 'setSearch'; query: string}
   | {type: 'setAccent'; accent: AccentChoice; custom?: string | null}
   | {type: 'setConfig'; config: Config}
@@ -200,6 +202,7 @@ function reduceState(state: State, action: Action): State {
       return {
         ...state,
         view: action.view,
+        settingsTarget: action.view === 'settings' ? action.settingsTarget ?? null : null,
         currentPlaylistId:
           action.playlistId !== undefined ? action.playlistId : action.view === 'clips' ? state.currentPlaylistId : null,
       };
