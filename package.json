@@ -13,7 +13,7 @@
   },
   "homepage": "https://github.com/splitshotz/Vice#readme",
   "scripts": {
-    "build": "vite build",
+    "build": "vite build && bun build ui-src/boot.ts --target browser --minify --outfile vice/ui/scripts/boot.js",
     "dev": "vite build --watch",
     "typecheck": "tsc --noEmit",
     "accents": "node --import ./tools/mcu-resolve.mjs tools/derive-accents.mjs",
