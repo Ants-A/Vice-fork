@@ -205,7 +205,9 @@ esac
     const originalCanPlay = HTMLMediaElement.prototype.canPlayType;
     HTMLMediaElement.prototype.canPlayType = function(type) {return ${forceWebm ? '/mp4|avc1|hvc1|hev1/i.test(type)' : 'false'} ? '' : originalCanPlay.call(this, type);};
     localStorage.setItem('vice_tutorial_shown','1');localStorage.setItem('vice_whats_new_seen','2.17.0');localStorage.setItem('vice-muted','1');
-    window.__viceSmoke={bufferObserved:false,gains:[]};
+    window.__viceSmoke={bufferObserved:false,gains:[],audio:[],contexts:[]};
+    const originalSource = AudioContext.prototype.createMediaElementSource;
+    AudioContext.prototype.createMediaElementSource = function(element) { window.__viceSmoke.audio.push(element); window.__viceSmoke.contexts.push(this); return originalSource.call(this, element); };
     const originalGain = AudioContext.prototype.createGain;
     AudioContext.prototype.createGain = function() { const gain = originalGain.call(this); window.__viceSmoke.gains.push(gain); return gain; };
     const NativeWebSocket = window.WebSocket;
@@ -301,6 +303,17 @@ esac
   if (!original) await until(() => cdp.evaluate(`window.__viceSmoke.bufferObserved`), 'buffered timeline never became visible');
   assert.equal(await cdp.evaluate(`document.querySelectorAll('.video-buffering').length`), 0, 'buffering overlay must be absent');
   await until(() => cdp.evaluate(`(()=>{const v=document.querySelector('.viewer-video');return Boolean(v&&${original ? "!v.currentSrc.includes('proxy=')" : "v.currentSrc.includes('proxy=" + previewQuery + "')"}&&v.videoWidth>0&&v.currentTime>0&&!v.paused&&!v.error);})()`), 'WebM fallback never reached active video playback', 60000);
+  if (process.env.VICE_SMOKE_AUDIO_CONTINUITY === '1') {
+    await until(() => cdp.evaluate(`window.__viceSmoke.audio.length===1 && !document.querySelector('.viewer-source input[type=range]')?.disabled`), 'single audio stream did not become ready');
+    await cdp.evaluate(`{const v=document.querySelector('.viewer-video'),a=window.__viceSmoke.audio[0];v.currentTime=1;window.__viceSmoke.audioPauses=0;window.__viceSmoke.audioSeeks=0;a.addEventListener('pause',()=>window.__viceSmoke.audioPauses++);a.addEventListener('seeking',()=>window.__viceSmoke.audioSeeks++);v.play();}`);
+    await until(() => cdp.evaluate(`(()=>{const a=window.__viceSmoke.audio[0];return !a.paused && a.currentTime>1.2})()`), 'single source did not begin playback');
+    const start = await cdp.evaluate(`window.__viceSmoke.audio[0].currentTime`);
+    const pauses = await cdp.evaluate(`window.__viceSmoke.audioPauses`);
+    await delay(4000);
+    const result = await cdp.evaluate(`(()=>{const a=window.__viceSmoke.audio[0],v=document.querySelector('.viewer-video');return {audio:a.currentTime,video:v.currentTime,paused:a.paused,pauses:window.__viceSmoke.audioPauses,seeks:window.__viceSmoke.audioSeeks}})()`);
+    assert(!result.paused && result.pauses===pauses && result.audio-start>3.5 && Math.abs(result.audio-result.video)<0.3, `single source lost continuity: ${JSON.stringify(result)}`);
+    throw new Error('AUDIO_CONTINUITY_SMOKE_PASSED');
+  }
   if (audioSmoke) {
     await until(() => cdp.evaluate(`document.querySelectorAll('.viewer-source input[type=range]:not(:disabled)').length === 2`), 'separate audio streams did not become ready', 30000);
     const initialLevels = await cdp.evaluate(`Array.from(document.querySelectorAll('.viewer-source input[type=range]')).map(i=>Number(i.value))`);
@@ -319,8 +332,31 @@ esac
     await cdp.send('Input.dispatchKeyEvent', {type:'keyDown', key:'Enter', code:'Enter', windowsVirtualKeyCode:13});
     await cdp.send('Input.dispatchKeyEvent', {type:'keyUp', key:'Enter', code:'Enter', windowsVirtualKeyCode:13});
     await until(() => cdp.evaluate(`document.querySelectorAll('.viewer-source input[type=range]')[1].value==='50'`), 'typed percentage did not update slider');
-    // Unmute to inspect the actual GainNodes rather than only the displayed values.
+    const audioClip = await (await fetch(`${base}/api/clips/smoke`)).json();
+    const nodeCount = await cdp.evaluate(`window.__viceSmoke.gains.length`);
+    await cdp.evaluate(`window.__viceSmoke.socket.onmessage({data:JSON.stringify({type:'clip_saved',clip:{...${JSON.stringify(audioClip)},views:999}})})`);
+    await delay(400);
+    assert.equal(await cdp.evaluate(`window.__viceSmoke.gains.length`), nodeCount, 'metadata updates must not recreate audio sources');
+    await cdp.evaluate(`{const video=document.querySelector('.viewer-video');video.currentTime=1;video.play();}`);
+    await until(() => cdp.evaluate(`window.__viceSmoke.audio.slice(-2).every(a=>!a.paused)`), 'sources did not start', 5000);
+    await cdp.evaluate(`document.querySelector('.viewer-video').dispatchEvent(new Event('waiting'))`);
+    await until(() => cdp.evaluate(`window.__viceSmoke.audio.slice(-2).every(a=>a.paused)`), 'sources did not pause on buffering');
+    await cdp.evaluate(`document.querySelector('.viewer-video').dispatchEvent(new Event('canplay'))`);
+    await until(() => cdp.evaluate(`window.__viceSmoke.audio.slice(-2).every(a=>!a.paused)`), 'sources did not resume after buffering', 5000);
     await cdp.evaluate(`document.querySelector('.player-volume button').click()`);
+    await cdp.evaluate(`window.__viceSmoke.audio.at(-1).dispatchEvent(new Event('waiting'))`);
+    await until(() => cdp.evaluate(`!document.querySelector('.viewer-video').muted && window.__viceSmoke.audio.slice(-2).every(a=>a.paused)`), 'audio stall did not fall back without double playback');
+    await cdp.evaluate(`window.__viceSmoke.audio.at(-1).dispatchEvent(new Event('canplay'))`);
+    await until(() => cdp.evaluate(`document.querySelector('.viewer-video').muted && window.__viceSmoke.audio.slice(-2).every(a=>!a.paused)`), 'audio did not recover from source stall');
+    await cdp.evaluate(`{const a=window.__viceSmoke.audio.at(-1);window.__viceSmoke.pendingSeeks=0;Object.defineProperties(a,{seeking:{configurable:true,get:()=>true},currentTime:{configurable:true,get:()=>0,set:()=>window.__viceSmoke.pendingSeeks++}});}`);
+    await delay(350);
+    assert.equal(await cdp.evaluate(`window.__viceSmoke.pendingSeeks`), 0, 'a pending source seek must not be restarted');
+    await cdp.evaluate(`{const a=window.__viceSmoke.audio.at(-1);delete a.seeking;delete a.currentTime;}`);
+    await cdp.evaluate(`window.__viceSmoke.contexts.at(-1).suspend()`);
+    await until(() => cdp.evaluate(`!document.querySelector('.viewer-video').muted`), 'native playback did not recover after audio context suspension');
+    await cdp.evaluate(`window.__viceSmoke.contexts.at(-1).resume()`);
+    await until(() => cdp.evaluate(`document.querySelector('.viewer-video').muted`), 'separate playback did not resume after audio context recovery');
+    // Unmute to inspect the actual GainNodes rather than only the displayed values.
     await until(() => cdp.evaluate(`{const g=window.__viceSmoke.gains.slice(-2).map(n=>n.gain.value);g.length===2&&g[0]>0&&Math.abs(g[0]/g[1]-8)<0.01}`), 'independent gains did not apply 400% and 50%', 5000);
   }
   const firstFrameMs = Date.now() - openedAt;
@@ -869,8 +905,8 @@ esac
   }
   }
 } catch (error) {
-  if (error.message === 'AUDIO_GUIDE_SMOKE_PASSED') {
-    console.log('Single-track guidance opens Audio settings.');
+  if (error.message === 'AUDIO_GUIDE_SMOKE_PASSED' || error.message === 'AUDIO_CONTINUITY_SMOKE_PASSED') {
+    console.log(error.message === 'AUDIO_GUIDE_SMOKE_PASSED' ? 'Single-track guidance opens Audio settings.' : 'Single audio source played continuously.');
   } else {
   console.error(error);
   if (cdp) { try { console.error('Page state:', await cdp.evaluate(`({url:location.href,visibility:document.visibilityState,seekEvents:window.__viceSmoke?.seekEvents,thumbnail:document.querySelector('.clip-card')?.getBoundingClientRect().toJSON(),body:document.body.innerText.slice(0,3000),videos:Array.from(document.querySelectorAll('video')).map(v=>({src:v.currentSrc,width:v.videoWidth,duration:v.duration,currentTime:v.currentTime,paused:v.paused,seeking:v.seeking,readyState:v.readyState,error:v.error&&{code:v.error.code,message:v.error.message}}))})`)); } catch {} }

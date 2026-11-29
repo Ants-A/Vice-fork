@@ -6,12 +6,13 @@ import {t} from '../lib/i18n';
 export function ViewerAudioSources({clip, videoRef, active, volume, muted, onReadyChange, onAudioSettings}: {
   clip: Clip | null; videoRef: RefObject<HTMLVideoElement | null>; active: boolean; volume: number; muted: boolean; onReadyChange: (ready: boolean) => void; onAudioSettings: () => void;
 }) {
+  const trackData = JSON.stringify(clip?.audio_tracks ?? []);
   const tracks = useMemo(() => {
-    const all = clip?.audio_tracks ?? [];
+    const all: NonNullable<Clip['audio_tracks']> = JSON.parse(trackData);
     // Recordings with a compatibility mix expose that mix before their source streams.
     const sources = all.length > 2 && /^mix$/i.test(all[0].title.trim()) ? all.slice(1) : all;
     return sources.map((track, i) => ({...track, label: track.title && !/^(soundhandler|audiohandler)$/i.test(track.title.trim()) ? track.title : (i === 0 ? t('viewer.audioDevice') : i === 1 ? t('viewer.audioMicrophone') : t('viewer.audioNumber', {number: i + 1}))}));
-  }, [clip]);
+  }, [trackData]);
   const [status, setStatus] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [levels, setLevels] = useState<Record<number, number>>({});
   const [nodes, setNodes] = useState<Array<{audio: HTMLAudioElement; gain: GainNode; index: number}>>([]);
@@ -28,6 +29,7 @@ export function ViewerAudioSources({clip, videoRef, active, volume, muted, onRea
     let disposed = false;
     let ready = false;
     let buffering = false;
+    const stalled = new Set<HTMLAudioElement>();
     const revision = new URL(clip.video_url, window.location.href).search;
     const entries = tracks.map(track => {
       const audio = new Audio(`/api/clips/${encodeURIComponent(clip.slug)}/audio/${track.index}${revision}`);
@@ -48,18 +50,36 @@ export function ViewerAudioSources({clip, videoRef, active, volume, muted, onRea
       if (!failed && !ready && entries.every(({audio}) => audio.readyState >= 2)) {
         ready = true;
         setStatus('ready');
-        onReadyChange(true);
+        onReadyChange(context.state === 'running' && stalled.size === 0);
+        sync();
+      }
+    };
+    const sourceWaiting = (event: Event) => {
+      const audio = event.currentTarget as HTMLAudioElement;
+      if (!ready || failed || disposed || video.paused || video.seeking || buffering) return;
+      stalled.add(audio);
+      entries.forEach(entry => entry.audio.pause());
+      onReadyChange(false);
+    };
+    const sourceCanPlay = (event: Event) => {
+      const audio = event.currentTarget as HTMLAudioElement;
+      stalled.delete(audio);
+      checkReady();
+      if (ready && !failed && stalled.size === 0) {
+        if (context.state === 'running') video.muted = true;
+        onReadyChange(context.state === 'running');
         sync();
       }
     };
     entries.forEach(({audio}) => {
-      audio.addEventListener('canplay', checkReady);
+      audio.addEventListener('canplay', sourceCanPlay);
+      audio.addEventListener('waiting', sourceWaiting);
       audio.addEventListener('error', fail);
     });
     const sync = () => {
-      if (!ready || failed) return;
+      if (!ready || failed || stalled.size > 0) return;
       for (const {audio} of entries) {
-        if (Math.abs(audio.currentTime - video.currentTime) > 0.08) audio.currentTime = video.currentTime;
+        if (!audio.seeking && Math.abs(audio.currentTime - video.currentTime) > 0.15) audio.currentTime = video.currentTime;
         audio.playbackRate = video.playbackRate;
         if (video.paused || video.seeking || buffering || video.readyState < 3) audio.pause();
         else if (audio.paused) void audio.play().catch(error => {
@@ -70,9 +90,13 @@ export function ViewerAudioSources({clip, videoRef, active, volume, muted, onRea
     const play = () => { void context.resume().then(sync).catch(fail); };
     const waiting = () => { buffering = true; sync(); };
     const playing = () => { buffering = false; sync(); };
+    const canPlay = () => { if (video.readyState >= 3) { buffering = false; sync(); } };
+    const contextChanged = () => { if (!disposed && ready && !failed) onReadyChange(context.state === 'running' && stalled.size === 0); };
     const events = ['pause', 'seeking', 'seeked', 'timeupdate', 'ratechange'];
     video.addEventListener('waiting', waiting);
     video.addEventListener('playing', playing);
+    video.addEventListener('canplay', canPlay);
+    context.addEventListener('statechange', contextChanged);
     video.addEventListener('play', play);
     events.forEach(event => video.addEventListener(event, sync));
     play();
@@ -84,8 +108,10 @@ export function ViewerAudioSources({clip, videoRef, active, volume, muted, onRea
       video.removeEventListener('play', play);
       video.removeEventListener('waiting', waiting);
       video.removeEventListener('playing', playing);
+      video.removeEventListener('canplay', canPlay);
+      context.removeEventListener('statechange', contextChanged);
       events.forEach(event => video.removeEventListener(event, sync));
-      entries.forEach(({audio}) => { audio.removeEventListener('canplay', checkReady); audio.removeEventListener('error', fail); audio.pause(); audio.removeAttribute('src'); audio.load(); });
+      entries.forEach(({audio}) => { audio.removeEventListener('canplay', sourceCanPlay); audio.removeEventListener('waiting', sourceWaiting); audio.removeEventListener('error', fail); audio.pause(); audio.removeAttribute('src'); audio.load(); });
       void context.close();
     };
   }, [active, clip?.slug, clip?.video_url, tracks, videoRef, onReadyChange]);
