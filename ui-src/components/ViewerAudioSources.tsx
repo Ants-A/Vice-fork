@@ -1,4 +1,4 @@
-import {useEffect, useMemo, useState, type RefObject} from 'react';
+import {useEffect, useMemo, useRef, useState, type RefObject} from 'react';
 import type {Clip} from '../lib/types';
 import {t} from '../lib/i18n';
 
@@ -99,11 +99,34 @@ export function ViewerAudioSources({clip, videoRef, active, volume, muted, onRea
       <p>{t('viewer.singleAudioHelp')}</p>
       <button type="button" className="btn btn-quiet btn-sm" onClick={onAudioSettings}>{t('viewer.openAudioSettings')}</button>
     </div> : null}
-    {tracks.length === 0 ? <p>{t('viewer.noAudioTracks')}</p> : tracks.map(track => <label className="viewer-source" key={track.index}>
-      <span className="viewer-source-name">{track.label}</span>
-      <input type="range" disabled={status !== 'ready'} min="0" max="400" step="1" value={levels[track.index] ?? 100}
-        aria-label={t('viewer.audioVolume', {name: track.label})} onChange={event => setLevels(current => ({...current, [track.index]: Number(event.target.value)}))} />
-      <span className="mono">{levels[track.index] ?? 100}%</span>
-    </label>)}
+    {tracks.length === 0 ? <p>{t('viewer.noAudioTracks')}</p> : tracks.map(track => <SourceLevel key={track.index}
+      name={track.label} value={levels[track.index] ?? 100} disabled={status !== 'ready'}
+      onChange={value => setLevels(current => ({...current, [track.index]: value}))} />)}
   </section>;
+}
+
+function SourceLevel({name, value, disabled, onChange}: {name: string; value: number; disabled: boolean; onChange: (value: number) => void}) {
+  const [draft, setDraft] = useState(String(value));
+  const cancel = useRef(false);
+  useEffect(() => { setDraft(String(value)); }, [value]);
+  const commit = () => {
+    if (cancel.current) { cancel.current = false; setDraft(String(value)); return; }
+    const parsed = /^\d+$/.test(draft.trim()) ? Number(draft) : NaN;
+    const next = Number.isFinite(parsed) ? Math.max(0, Math.min(400, parsed)) : value;
+    setDraft(String(next));
+    onChange(next);
+  };
+  return <div className="viewer-source">
+    <span className="viewer-source-name">{name}</span>
+    <input type="range" disabled={disabled} min="0" max="400" step="1" value={value}
+      aria-label={t('viewer.audioVolume', {name})} onChange={event => onChange(Number(event.target.value))} />
+    <label className="viewer-source-percent mono">
+      <input type="text" inputMode="numeric" disabled={disabled} value={draft} aria-label={t('viewer.audioVolumePercent', {name})}
+        onChange={event => setDraft(event.target.value)} onFocus={event => event.currentTarget.select()} onBlur={commit}
+        onKeyDown={event => {
+          if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.blur(); }
+          if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); cancel.current = true; event.currentTarget.blur(); }
+        }} />%
+    </label>
+  </div>;
 }

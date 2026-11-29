@@ -302,11 +302,23 @@ esac
   assert.equal(await cdp.evaluate(`document.querySelectorAll('.video-buffering').length`), 0, 'buffering overlay must be absent');
   await until(() => cdp.evaluate(`(()=>{const v=document.querySelector('.viewer-video');return Boolean(v&&${original ? "!v.currentSrc.includes('proxy=')" : "v.currentSrc.includes('proxy=" + previewQuery + "')"}&&v.videoWidth>0&&v.currentTime>0&&!v.paused&&!v.error);})()`), 'WebM fallback never reached active video playback', 60000);
   if (audioSmoke) {
-    await until(() => cdp.evaluate(`document.querySelectorAll('.viewer-source input:not(:disabled)').length === 2`), 'separate audio streams did not become ready', 30000);
-    const initialLevels = await cdp.evaluate(`Array.from(document.querySelectorAll('.viewer-source input')).map(i=>Number(i.value))`);
+    await until(() => cdp.evaluate(`document.querySelectorAll('.viewer-source input[type=range]:not(:disabled)').length === 2`), 'separate audio streams did not become ready', 30000);
+    const initialLevels = await cdp.evaluate(`Array.from(document.querySelectorAll('.viewer-source input[type=range]')).map(i=>Number(i.value))`);
     assert.deepEqual(initialLevels, [100, 100], 'audio sources should start at 100%');
-    await cdp.evaluate(`{const inputs=document.querySelectorAll('.viewer-source input');for(const [i,value] of [[0,400],[1,50]]){Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(inputs[i],value);inputs[i].dispatchEvent(new Event('input',{bubbles:true}));}}`);
-    await until(() => cdp.evaluate(`Array.from(document.querySelectorAll('.viewer-source input')).map(i=>Number(i.value)).join(',')==='400,50'`), 'independent source sliders did not update');
+    await cdp.evaluate(`{const inputs=document.querySelectorAll('.viewer-source input[type=range]');for(const [i,value] of [[0,400],[1,50]]){Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(inputs[i],value);inputs[i].dispatchEvent(new Event('input',{bubbles:true}));}}`);
+    await until(() => cdp.evaluate(`Array.from(document.querySelectorAll('.viewer-source input[type=range]')).map(i=>Number(i.value)).join(',')==='400,50'`), 'independent source sliders did not update');
+    const percent = `.viewer-source-percent input`;
+    await cdp.evaluate(`document.querySelectorAll('.viewer-source-percent')[1].click()`);
+    assert(await cdp.evaluate(`document.activeElement === document.querySelectorAll('${percent}')[1]`), 'clicking the percentage must focus the editor');
+    await cdp.send('Input.insertText', {text:'999'});
+    await cdp.send('Input.dispatchKeyEvent', {type:'keyDown', key:'Enter', code:'Enter', windowsVirtualKeyCode:13});
+    await cdp.send('Input.dispatchKeyEvent', {type:'keyUp', key:'Enter', code:'Enter', windowsVirtualKeyCode:13});
+    await until(() => cdp.evaluate(`document.querySelectorAll('.viewer-source input[type=range]')[1].value==='400'`), 'typed volume did not clamp to 400%');
+    await cdp.evaluate(`document.querySelectorAll('${percent}')[1].focus()`);
+    await cdp.send('Input.insertText', {text:'50'});
+    await cdp.send('Input.dispatchKeyEvent', {type:'keyDown', key:'Enter', code:'Enter', windowsVirtualKeyCode:13});
+    await cdp.send('Input.dispatchKeyEvent', {type:'keyUp', key:'Enter', code:'Enter', windowsVirtualKeyCode:13});
+    await until(() => cdp.evaluate(`document.querySelectorAll('.viewer-source input[type=range]')[1].value==='50'`), 'typed percentage did not update slider');
     // Unmute to inspect the actual GainNodes rather than only the displayed values.
     await cdp.evaluate(`document.querySelector('.player-volume button').click()`);
     await until(() => cdp.evaluate(`{const g=window.__viceSmoke.gains.slice(-2).map(n=>n.gain.value);g.length===2&&g[0]>0&&Math.abs(g[0]/g[1]-8)<0.01}`), 'independent gains did not apply 400% and 50%', 5000);
