@@ -1,6 +1,6 @@
 // Derives Vice's five accent schemes and writes ui-src/theme/accents.ts.
 //
-// Run with: npm run accents
+// Run with: bun run accents
 //
 // Every colour in the UI comes from here. Each of the five swatches is a real
 // Material 3 dark scheme built from that swatch as the seed, so cards, inactive

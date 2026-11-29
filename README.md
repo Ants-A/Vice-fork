@@ -20,9 +20,9 @@ cargo build --release --locked
 The checked-in UI bundle means Node is optional. To rebuild the interface:
 
 ```sh
-npm ci
-npm run typecheck
-npm run build
+bun install --frozen-lockfile
+bun run typecheck
+bun run build
 ```
 
 Install `gpu-screen-recorder` for GPU replay capture. Vice can also use `wf-recorder` on supported Wayland compositors or FFmpeg's X11 capture. `ffmpeg` and `ffprobe` handle media processing. Optional tools:
@@ -127,11 +127,11 @@ cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 cargo test --no-default-features --all-targets
-npm run test:player
-npm run typecheck
-npm run build
+bun run test:player
+bun run typecheck
+bun run build
 # With a Chromium-compatible browser and target/debug/vice built:
-VICE_SMOKE_BROWSER=/path/to/chromium npm run test:browser
+VICE_SMOKE_BROWSER=/path/to/chromium bun run test:browser
 ```
 
 Rust tests cover configuration, input dispatch, process ownership, Discord IPC framing, playlist lifecycle, public API isolation, and real FFmpeg media/export operations. The daemon integration test uses isolated state and an intentionally unavailable capture backend, so it does not record your desktop. Local sockets must be permitted for the IPC and server tests. Hardware capture, native window presentation, and compositor-specific behavior still need testing on the target desktop; automated media fixtures do not establish GPU or compositor compatibility.

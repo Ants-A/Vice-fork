@@ -19,7 +19,7 @@ import type {AccentRamp} from './accents';
  * browser, for a colour the user picked.
  *
  * This file and the generator have to agree, or a custom accent would be a
- * different design system to the five shipped ones. `npm run accents:verify`
+ * different design system to the five shipped ones. `bun run accents:verify`
  * derives all five shipped seeds through this code and diffs the result
  * against the generated accents.ts, role by role. It is wired into the Python
  * suite as well, so drift fails the build rather than shipping quietly.

@@ -1,6 +1,6 @@
 // Starts a new translation.
 //
-// Run with: npm run i18n:new -- pt-BR
+// Run with: bun run i18n:new -- pt-BR
 //
 // Copies en.json under the new name with the English text left in place as the
 // values, so a translator overwrites in place and never has to invent the key
@@ -14,7 +14,7 @@ const LOCALES_DIR = new URL('../ui-src/locales/', import.meta.url);
 
 const name = process.argv[2];
 if (!name) {
-  console.error('Usage: npm run i18n:new -- <locale>   for example pt-BR, pl, fr');
+  console.error('Usage: bun run i18n:new -- <locale>   for example pt-BR, pl, fr');
   process.exit(1);
 }
 // BCP 47 as far as Vice needs it: a language, optionally a region.
@@ -58,6 +58,6 @@ Next:
   1. Translate the values in ui-src/locales/${name}.json. Leave the keys alone.
   2. Put your language's own name in LOCALE_LABELS in ui-src/locales/index.ts,
      spelled the way you would spell it, for example Português (Brasil).
-  3. npm run i18n:check   to see how much is left.
+  3. bun run i18n:check   to see how much is left.
   4. Open a pull request. A partly finished translation is fine: anything you
      have not done falls back to English.`);

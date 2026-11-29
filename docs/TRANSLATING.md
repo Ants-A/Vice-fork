@@ -15,8 +15,8 @@ to the repository.
 ```bash
 git clone https://github.com/splitshotz/Vice
 cd Vice
-npm install
-npm run i18n:new -- pt-BR
+bun install --frozen-lockfile
+bun run i18n:new -- pt-BR
 ```
 
 Use your own language tag in place of `pt-BR`: `fr`, `de`, `pl`, `es-MX`. That
@@ -56,7 +56,7 @@ Three things to keep:
 **3. Check your work.**
 
 ```bash
-npm run i18n:check
+bun run i18n:check
 ```
 
 It prints how much of each language is done and what is still English. It also
@@ -66,7 +66,7 @@ something.
 To see it running, build the interface and restart Vice:
 
 ```bash
-npm run build
+bun run build
 systemctl --user restart vice.service
 ```
 
@@ -89,7 +89,7 @@ Nothing breaks either way.
 messages from the daemon stay in English, because those get pasted into bug
 reports and have to be readable by whoever is answering.
 
-**English is the source.** When a string changes in English, `npm run i18n:check`
+**English is the source.** When a string changes in English, `bun run i18n:check`
 will show your language as having gone stale rather than silently drifting. A
 follow-up pull request with just those strings is welcome and takes a minute.
 

@@ -97,9 +97,9 @@ pkg-config --exists gtk+-3.0 webkit2gtk-4.1 || { printf 'GTK3 and WebKit2GTK 4.1
 cd "$repo_dir"
 # The committed bundle is usable without Node. Rebuild after editing ui-src.
 if [[ ! -s vice/ui/scripts/app.js ]]; then
-    command -v npm >/dev/null || { printf 'UI bundle missing; install Node.js/npm and run npm ci && npm run build.\n' >&2; exit 1; }
-    npm ci
-    npm run build
+    command -v bun >/dev/null || { printf 'UI bundle missing; install Bun and run bun install --frozen-lockfile && bun run build.\n' >&2; exit 1; }
+    bun install --frozen-lockfile
+    bun run build
 fi
 cargo build --release --locked
 install -Dm755 target/release/vice "$bin_dir/vice"

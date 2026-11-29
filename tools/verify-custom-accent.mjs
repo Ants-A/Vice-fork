@@ -1,6 +1,6 @@
 // Proves the runtime accent derivation agrees with the build-time generator.
 //
-// Run with: npm run accents:verify
+// Run with: bun run accents:verify
 //
 // ui-src/theme/deriveAccent.ts builds a Material 3 scheme in the browser for a
 // colour the user picked. tools/derive-accents.mjs builds the same thing at

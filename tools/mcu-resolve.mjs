@@ -6,7 +6,7 @@
 //
 // This hook appends .js to extensionless relative specifiers, and only for
 // files inside that package, so nothing else in the build can be affected by
-// it. Registered by `npm run accents`; nothing at runtime uses it.
+// it. Registered by `bun run accents`; nothing at runtime uses it.
 import {register} from 'node:module';
 import {pathToFileURL} from 'node:url';
 

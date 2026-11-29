@@ -1,7 +1,7 @@
 // Reports translation coverage, and finds copy that never made it into a
 // locale file.
 //
-// Run with: npm run i18n:check
+// Run with: bun run i18n:check
 //
 // Two jobs. For a translator it answers "what is left for my language", which
 // is the question that otherwise means diffing JSON by hand. For Vice it
