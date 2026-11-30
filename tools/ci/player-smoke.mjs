@@ -236,6 +236,14 @@ esac
     HTMLMediaElement.prototype.canPlayType = function(type) {return ${forceWebm ? '/mp4|avc1|hvc1|hev1/i.test(type)' : 'false'} ? '' : originalCanPlay.call(this, type);};
     localStorage.setItem('vice_tutorial_shown','1');localStorage.setItem('vice_whats_new_seen','2.17.0');localStorage.setItem('vice-muted','1');
     window.__viceSmoke={bufferObserved:false,gains:[],audio:[],contexts:[],analysers:[]};
+    if (${process.env.VICE_SMOKE_AUDIO_PENDING === '1'}) {
+      const originalPlay = HTMLMediaElement.prototype.play;
+      window.__viceSmoke.holdAudioPlay = true;
+      HTMLMediaElement.prototype.play = function() {
+        if (this instanceof HTMLAudioElement && this.src.includes('/audio/1') && window.__viceSmoke.holdAudioPlay) return new Promise(() => {});
+        return originalPlay.call(this);
+      };
+    }
     const originalSource = AudioContext.prototype.createMediaElementSource;
     AudioContext.prototype.createMediaElementSource = function(element) { window.__viceSmoke.audio.push(element); window.__viceSmoke.contexts.push(this); const source = originalSource.call(this, element); const analyser = this.createAnalyser(); analyser.fftSize = 2048; source.connect(analyser); window.__viceSmoke.analysers.push(analyser); return source; };
     const originalGain = AudioContext.prototype.createGain;
@@ -351,6 +359,17 @@ esac
   viewerOpened=true;
   const openedAt = Date.now();
   await cdp.evaluate(`document.querySelector('.clip-card .clip-thumb').click()`);
+  if (process.env.VICE_SMOKE_AUDIO_PENDING === '1') {
+    await until(() => cdp.evaluate(`document.querySelectorAll('.viewer-source-percent input:not(:disabled)').length === 2`), 'audio sources did not buffer', 30000);
+    await cdp.evaluate(`document.querySelector('.player-volume button').click()`);
+    await until(() => cdp.evaluate(`!document.querySelector('.viewer-video').paused`), 'video did not play');
+    await delay(500);
+    assert(await cdp.evaluate(`!document.querySelector('.viewer-video').muted`), 'native mix muted while an audio source had not started');
+    assert.equal(await cdp.evaluate(`window.__viceSmoke.gains[0].gain.value`), 0, 'partially started sources must not play over the native mix');
+    await cdp.evaluate(`window.__viceSmoke.holdAudioPlay=false`);
+    await until(() => cdp.evaluate(`document.querySelector('.viewer-video').muted && window.__viceSmoke.audio.slice(-2).every(a=>!a.paused)`), 'independent sources did not take over after playback started');
+    throw new Error('AUDIO_PENDING_SMOKE_PASSED');
+  }
   if (process.env.VICE_SMOKE_AUDIO_GUIDE === '1') {
     await until(() => cdp.evaluate(`Boolean(document.querySelector('.viewer-source-help button'))`), 'single-track guidance did not appear');
     await cdp.evaluate(`document.querySelector('.viewer-source-help button').click()`);
@@ -1103,6 +1122,8 @@ esac
 } catch (error) {
   if (error.message === 'MIC_UPGRADE_SMOKE_PASSED') {
     console.log('Microphone toggle upgraded legacy capture and preserved custom tracks.');
+  } else if (error.message === 'AUDIO_PENDING_SMOKE_PASSED') {
+    console.log('Native audio remains available until all separate sources start.');
   } else if (error.message === 'AUDIO_GUIDE_SMOKE_PASSED' || error.message === 'AUDIO_CONTINUITY_SMOKE_PASSED' || error.message === 'AUDIO_DELAY_SMOKE_PASSED' || error.message === 'AUDIO_FAILURE_SMOKE_PASSED' || error.message === 'AUDIO_RAPID_SMOKE_PASSED') {
     console.log(error.message === 'AUDIO_GUIDE_SMOKE_PASSED' ? 'Single-track guidance opens Audio settings.' : error.message === 'AUDIO_DELAY_SMOKE_PASSED' ? 'Delayed audio sources recover successfully.' : error.message === 'AUDIO_FAILURE_SMOKE_PASSED' ? 'Failed audio boost can return to native playback.' : error.message === 'AUDIO_RAPID_SMOKE_PASSED' ? 'Rapid audio transitions retain native playback.' : 'Single audio source played continuously.');
   } else {

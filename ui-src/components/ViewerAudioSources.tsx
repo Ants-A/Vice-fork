@@ -38,23 +38,39 @@ export function ViewerAudioSources({clip, videoRef, active, currentTime, duratio
     onReadyChange(false);
     setStatus('loading');
     let context: AudioContext;
-    try { context = new AudioContext(); } catch { setStatus('failed'); return; }
+    let outputGain: GainNode;
+    try {
+      context = new AudioContext();
+      outputGain = context.createGain();
+      outputGain.gain.value = 0;
+      outputGain.connect(context.destination);
+    } catch { setStatus('failed'); return; }
     // Separate streams may be unavailable on some systems; keep native playback in that case.
     let failed = false;
     let disposed = false;
     let ready = false;
     let buffering = false;
     const stalled = new Set<HTMLAudioElement>();
+    const playingSources = new Set<HTMLAudioElement>();
     const revision = new URL(clip.video_url, window.location.href).search;
     const entries: Array<{audio: HTMLAudioElement; gain: GainNode; index: number}> = [];
     const createdAudio: HTMLAudioElement[] = [];
+    // Keep the embedded mix audible until every source has actually started.
+    // A buffered element can still have a pending play() indefinitely.
+    const updateOutput = () => {
+      const audible = !disposed && !failed && ready &&
+      context.state === 'running' && stalled.size === 0 &&
+      entries.every(({audio}) => !audio.paused && playingSources.has(audio));
+      outputGain.gain.value = audible ? 1 : 0;
+      onReadyChange(audible);
+    };
     try {
       for (const track of tracks) {
         const audio = new Audio(`/api/clips/${encodeURIComponent(clip.slug)}/audio/${track.index}${revision}`);
         createdAudio.push(audio);
         audio.preload = 'auto';
         const gain = context.createGain();
-        context.createMediaElementSource(audio).connect(gain).connect(context.destination);
+        context.createMediaElementSource(audio).connect(gain).connect(outputGain);
         entries.push({audio, gain, index: track.index});
       }
     } catch {
@@ -71,13 +87,13 @@ export function ViewerAudioSources({clip, videoRef, active, currentTime, duratio
       failed = true;
       setStatus('failed');
       entries.forEach(({audio}) => audio.pause());
-      onReadyChange(false);
+      updateOutput();
     };
     const checkReady = () => {
       if (!failed && !ready && entries.every(({audio}) => audio.readyState >= 2)) {
         ready = true;
         setStatus('ready');
-        onReadyChange(context.state === 'running' && stalled.size === 0);
+        updateOutput();
         sync();
       }
     };
@@ -87,7 +103,7 @@ export function ViewerAudioSources({clip, videoRef, active, currentTime, duratio
       stalled.add(audio);
       setStatus('stalled');
       entries.forEach(entry => entry.audio.pause());
-      onReadyChange(false);
+      updateOutput();
     };
     const recoverStalled = () => {
       if (!ready || failed || disposed || stalled.size === 0) return;
@@ -98,8 +114,7 @@ export function ViewerAudioSources({clip, videoRef, active, currentTime, duratio
       }
       if (stalled.size === 0) {
         setStatus('ready');
-        if (context.state === 'running') video.muted = true;
-        onReadyChange(context.state === 'running');
+        updateOutput();
         sync();
       }
     };
@@ -107,10 +122,20 @@ export function ViewerAudioSources({clip, videoRef, active, currentTime, duratio
       checkReady();
       recoverStalled();
     };
+    const sourcePlaying = (event: Event) => {
+      playingSources.add(event.currentTarget as HTMLAudioElement);
+      updateOutput();
+    };
+    const sourcePaused = (event: Event) => {
+      playingSources.delete(event.currentTarget as HTMLAudioElement);
+      updateOutput();
+    };
     entries.forEach(({audio}) => {
       audio.addEventListener('canplay', sourceCanPlay);
       audio.addEventListener('seeked', sourceCanPlay);
       audio.addEventListener('waiting', sourceWaiting);
+      audio.addEventListener('playing', sourcePlaying);
+      audio.addEventListener('pause', sourcePaused);
       audio.addEventListener('error', fail);
     });
     const sync = (forceSeek = false) => {
@@ -129,7 +154,7 @@ export function ViewerAudioSources({clip, videoRef, active, currentTime, duratio
     const waiting = () => { buffering = true; sync(); };
     const playing = () => { buffering = false; sync(); };
     const canPlay = () => { if (video.readyState >= 3) { buffering = false; sync(); } };
-    const contextChanged = () => { if (!disposed && ready && !failed) onReadyChange(context.state === 'running' && stalled.size === 0); };
+    const contextChanged = () => { if (!disposed) updateOutput(); };
     const tick = () => { recoverStalled(); sync(); };
     const seeked = () => { recoverStalled(); sync(true); };
     const events = ['pause', 'seeking', 'timeupdate', 'ratechange'];
@@ -153,7 +178,7 @@ export function ViewerAudioSources({clip, videoRef, active, currentTime, duratio
       context.removeEventListener('statechange', contextChanged);
       video.removeEventListener('seeked', seeked);
       events.forEach(event => video.removeEventListener(event, tick));
-      entries.forEach(({audio}) => { audio.removeEventListener('canplay', sourceCanPlay); audio.removeEventListener('seeked', sourceCanPlay); audio.removeEventListener('waiting', sourceWaiting); audio.removeEventListener('error', fail); audio.pause(); audio.removeAttribute('src'); audio.load(); });
+      entries.forEach(({audio}) => { audio.removeEventListener('canplay', sourceCanPlay); audio.removeEventListener('seeked', sourceCanPlay); audio.removeEventListener('waiting', sourceWaiting); audio.removeEventListener('playing', sourcePlaying); audio.removeEventListener('pause', sourcePaused); audio.removeEventListener('error', fail); audio.pause(); audio.removeAttribute('src'); audio.load(); });
       void context.close();
     };
   }, [active, clip?.slug, clip?.video_url, tracks, videoRef, onReadyChange, nativeSingle]);
