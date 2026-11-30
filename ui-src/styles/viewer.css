@@ -819,8 +819,8 @@ kbd {
 
 .trim-timeline {
   position: relative;
-  height: 40px;
-  flex: 0 0 40px;
+  height: 34px;
+  flex: 0 0 34px;
   display: flex;
   align-items: center;
   cursor: pointer;
@@ -830,20 +830,21 @@ kbd {
   position: absolute;
   left: 0;
   right: 0;
-  height: 10px;
-  border-radius: var(--radius-full);
-  background: var(--control);
+  height: 28px;
+  border-radius: 6px;
+  background: linear-gradient(to right, color-mix(in srgb, var(--color-accent) 40%, #000) var(--trim-progress), var(--vice-surface-high) var(--trim-progress));
+  overflow: hidden;
 }
+.trim-track .viewer-buffered { top: auto; bottom: 1px; height: 2px; }
 
 .trim-selection {
   position: absolute;
-  height: 10px;
-  border-radius: var(--radius-full);
-  background: var(--color-accent);
-  opacity: 0.55;
+  height: 28px;
+  border-block: 1px solid color-mix(in srgb, var(--color-text-primary) 35%, transparent);
+  pointer-events: none;
 }
 
-.trim-waveform-clip { position: absolute; inset: 4px 0; overflow: hidden; pointer-events: none; }
+.trim-waveform-clip { position: absolute; inset: 5px 0; overflow: hidden; pointer-events: none; }
 .trim-waveform {
   position: absolute;
   left: 0;
@@ -871,10 +872,10 @@ kbd {
   top: 50%;
   transform: translateY(-50%);
   width: 2px;
-  height: 18px;
+  height: 28px;
   margin-left: -1px;
   border-radius: 1px;
-  background: var(--color-text-primary);
+  background: #fff;
   pointer-events: none;
 }
 
@@ -882,13 +883,13 @@ kbd {
   position: absolute;
   top: 50%;
   transform: translateY(-50%);
-  width: 4px;
-  height: 26px;
-  margin-left: -2px;
+  width: 6px;
+  height: 32px;
+  margin-left: -3px;
   padding: 0;
-  border: 0;
-  border-radius: 2px;
-  background: var(--color-accent);
+  border: 1px solid #000;
+  border-radius: 1px;
+  background: #fff;
   cursor: ew-resize;
   transition: transform var(--duration-fast) var(--ease-standard);
 }

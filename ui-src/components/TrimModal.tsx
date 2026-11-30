@@ -476,7 +476,7 @@ export function TrimModal({
             const target = Math.max(start, Math.min(end, at));
             requestSeek(video, target);
           }}>
-            <div className="trim-track">
+            <div className="trim-track" style={{['--trim-progress' as string]: `${pct(playhead)}%`}}>
               {total > 0 ? buffer.ranges.map((range, index) => (
                 <div key={index} className="viewer-buffered" style={{left: `${pct(range.start)}%`, width: `${pct(range.end - range.start)}%`}} />
               )) : null}
@@ -501,7 +501,7 @@ export function TrimModal({
               type="button"
               className="trim-handle"
               data-dragging={dragging === 'start' || undefined}
-              style={{left: `${startPct}%`}}
+              style={{left: `clamp(3px, ${startPct}%, calc(100% - 3px))`}}
               aria-label={t('trim.startOfSelection')}
               onPointerDown={beginDrag('start')}
             />
@@ -509,7 +509,7 @@ export function TrimModal({
               type="button"
               className="trim-handle"
               data-dragging={dragging === 'end' || undefined}
-              style={{left: `${endPct}%`}}
+              style={{left: `clamp(3px, ${endPct}%, calc(100% - 3px))`}}
               aria-label={t('trim.endOfSelection')}
               onPointerDown={beginDrag('end')}
             />

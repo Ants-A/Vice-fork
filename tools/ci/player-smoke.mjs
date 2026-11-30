@@ -595,6 +595,8 @@ esac
     await cdp.evaluate(`window.__viceSmoke.restoreTrimWave()`);
     const trimWave = await cdp.evaluate(`{const svg=document.querySelector('.trim-waveform'),rects=svg.querySelectorAll('rect');({count:document.querySelectorAll('.trim-waveform').length,pointer:getComputedStyle(svg).pointerEvents,bounds:svg.getBoundingClientRect().toJSON(),clip:svg.parentElement.getBoundingClientRect().toJSON(),color:getComputedStyle(svg).fill,first:Number(rects[20].getAttribute('height')),second:Number(rects[60].getAttribute('height'))})}`);
     assert(trimWave.count===1 && trimWave.pointer==='none' && trimWave.first>70 && trimWave.second>70 && trimWave.bounds.height>20 && trimWave.bounds.width>100, `trim waveform must show activity from both sources without intercepting input: ${JSON.stringify(trimWave)}`);
+    const handleStyle = await cdp.evaluate(`Array.from(document.querySelectorAll('.trim-handle')).map(h=>({background:getComputedStyle(h).backgroundColor,border:getComputedStyle(h).borderColor,rect:h.getBoundingClientRect().toJSON(),track:document.querySelector('.trim-timeline').getBoundingClientRect().toJSON()}))`);
+    assert(handleStyle.length===2 && handleStyle.every(h=>h.background==='rgb(255, 255, 255)' && h.border==='rgb(0, 0, 0)' && h.rect.left >= h.track.left-0.1 && h.rect.right <= h.track.right+0.1), `trim handles must stay visible at both edges: ${JSON.stringify(handleStyle)}`);
     if (process.env.VICE_SMOKE_TRIM_WAVEFORM_SCREENSHOT) {await cdp.evaluate(`new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))`);const image=await cdp.send('Page.captureScreenshot',{format:'png'});await fs.writeFile(process.env.VICE_SMOKE_TRIM_WAVEFORM_SCREENSHOT,Buffer.from(image.data,'base64'));}
   }
 
@@ -628,6 +630,10 @@ esac
   if (process.env.VICE_SMOKE_SERIAL_SEEKS === '1') await until(() => cdp.evaluate(`!document.querySelector('.trim-video').seeking`), 'start seek did not settle');
   await dragTrim(1, 0.75);
   await until(() => cdp.evaluate(`Math.abs(document.querySelector('.trim-video').currentTime-6)<0.3`), 'end handle did not seek');
+  if (audioSmoke) {
+    await until(() => cdp.evaluate(`Math.abs(parseFloat(document.querySelector('.trim-track').style.getPropertyValue('--trim-progress'))-75)<4`), 'trim background did not follow playhead');
+    if (process.env.VICE_SMOKE_TRIM_WAVEFORM_SCREENSHOT) {await cdp.evaluate(`new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))`);const image=await cdp.send('Page.captureScreenshot',{format:'png'});await fs.writeFile(process.env.VICE_SMOKE_TRIM_WAVEFORM_SCREENSHOT,Buffer.from(image.data,'base64'));}
+  }
   if (process.env.VICE_SMOKE_SERIAL_SEEKS === '1') await until(() => cdp.evaluate(`!document.querySelector('.trim-video').seeking`), 'end seek did not settle');
   await cdp.evaluate(`(()=>{const h=document.querySelectorAll('.trim-handle')[0];const r=h.getBoundingClientRect();h.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,button:0,clientX:r.x+r.width/2,clientY:r.y+r.height/2}));window.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,button:0}));})()`);
   await until(() => cdp.evaluate(`Math.abs(document.querySelector('.trim-video').currentTime-2)<0.3`), 'clicking the start handle did not seek');
@@ -682,7 +688,7 @@ esac
     assert(layout.panel.bottom <= height, `trim controls overflow at ${width}px: ${JSON.stringify(layout)}`);
     assert(Math.abs(layout.stage.width / layout.stage.height - 16 / 9) < 0.02, `trim stage should match the viewer aspect ratio: ${JSON.stringify(layout)}`);
     if (width === 1920) assert(layout.stage.height > height * 0.46, `trim stage should be taller: ${JSON.stringify(layout)}`);
-    assert.deepEqual(layout.handles, [4, 4], 'trim handles must be thin');
+    assert.deepEqual(layout.handles, [6, 6], 'trim handles must be thin');
     assert(layout.handleCenters.every(center=>Math.abs(center-layout.trackCenter)<1), `trim handles must align with the track: ${JSON.stringify(layout)}`);
   }
   await cdp.send('Emulation.setDeviceMetricsOverride', {...initialViewport, deviceScaleFactor: 1, mobile: false});
