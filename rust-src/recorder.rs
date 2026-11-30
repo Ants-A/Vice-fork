@@ -2150,6 +2150,7 @@ async fn apply_audio(path: &Path, rc: &RecordingConfig) {
     }
     let mut graph = vec![];
     let mut maps = vec![];
+    let mut copy_audio = false;
     if separate {
         if meta.audio_streams != layout.len() {
             return;
@@ -2170,50 +2171,59 @@ async fn apply_audio(path: &Path, rc: &RecordingConfig) {
                 }
             })
             .collect();
-        let monitor = layout
-            .iter()
-            .skip(if mixed { 1 } else { 0 })
-            .flat_map(|t| t.split('|'))
-            .any(|p| source_kind(p) == "monitor");
-        let members: Vec<_> = if mixed {
-            (1..layout.len())
-                .filter(|i| !(monitor && layout[*i].split('|').all(|p| source_kind(p) == "app")))
-                .collect()
+        // Independent tracks at unity gain need no second AAC generation.
+        // Keep rebuilding mixed tracks so their established mix stays intact.
+        copy_audio = !mixed
+            && volumes.iter().all(|v| (*v - 1.).abs() < 0.001)
+            && !(rc.microphone_mono && rc.capture_microphone);
+        if copy_audio {
+            maps.extend((0..layout.len()).map(|i| format!("0:a:{i}")));
         } else {
-            vec![]
-        };
-        for (index, volume) in volumes.iter().enumerate() {
-            if mixed && index == 0 {
-                continue;
-            }
-            let mut filter = format!("[0:a:{index}]aformat=channel_layouts=stereo,volume={volume}");
-            if members.contains(&index) {
-                filter.push_str(&format!(",asplit=2[v{index}][m{index}]"));
+            let monitor = layout
+                .iter()
+                .skip(if mixed { 1 } else { 0 })
+                .flat_map(|t| t.split('|'))
+                .any(|p| source_kind(p) == "monitor");
+            let members: Vec<_> = if mixed {
+                (1..layout.len())
+                    .filter(|i| !(monitor && layout[*i].split('|').all(|p| source_kind(p) == "app")))
+                    .collect()
             } else {
-                filter.push_str(&format!("[v{index}]"));
-            }
-            graph.push(filter);
-        }
-        if mixed && !members.is_empty() {
-            graph.push(format!(
-                "{}amix=inputs={}:normalize=0[mix]",
-                members
-                    .iter()
-                    .map(|i| format!("[m{i}]"))
-                    .collect::<String>(),
-                members.len()
-            ));
-        }
-        for i in 0..layout.len() {
-            maps.push(if mixed && i == 0 {
-                if members.is_empty() {
-                    "0:a:0".into()
-                } else {
-                    "[mix]".into()
+                vec![]
+            };
+            for (index, volume) in volumes.iter().enumerate() {
+                if mixed && index == 0 {
+                    continue;
                 }
-            } else {
-                format!("[v{i}]")
-            });
+                let mut filter = format!("[0:a:{index}]aformat=channel_layouts=stereo,volume={volume}");
+                if members.contains(&index) {
+                    filter.push_str(&format!(",asplit=2[v{index}][m{index}]"));
+                } else {
+                    filter.push_str(&format!("[v{index}]"));
+                }
+                graph.push(filter);
+            }
+            if mixed && !members.is_empty() {
+                graph.push(format!(
+                    "{}amix=inputs={}:normalize=0[mix]",
+                    members
+                        .iter()
+                        .map(|i| format!("[m{i}]"))
+                        .collect::<String>(),
+                    members.len()
+                ));
+            }
+            for i in 0..layout.len() {
+                maps.push(if mixed && i == 0 {
+                    if members.is_empty() {
+                        "0:a:0".into()
+                    } else {
+                        "[mix]".into()
+                    }
+                } else {
+                    format!("[v{i}]")
+                });
+            }
         }
     } else if rc.capture_audio && rc.capture_microphone && meta.audio_streams >= 2 {
         let mono = if rc.microphone_mono {
@@ -2243,12 +2253,18 @@ async fn apply_audio(path: &Path, rc: &RecordingConfig) {
     let temporary = temporary_media(path, "levels");
     let mut cmd = strings(&["ffmpeg", "-hide_banner", "-loglevel", "error", "-i"]);
     cmd.push(path.to_string_lossy().into_owned());
-    cmd.extend(["-filter_complex".into(), graph.join(";")]);
+    if !graph.is_empty() {
+        cmd.extend(["-filter_complex".into(), graph.join(";")]);
+    }
     cmd.extend(strings(&["-map", "0:v?"]));
     for map in maps {
         cmd.extend(["-map".into(), map]);
     }
-    cmd.extend(strings(&["-c:v", "copy", "-c:a", "aac", "-b:a", "192k"]));
+    cmd.extend(if copy_audio {
+        strings(&["-c:v", "copy", "-c:a", "copy"])
+    } else {
+        strings(&["-c:v", "copy", "-c:a", "aac", "-b:a", "192k"])
+    });
     if separate {
         let mic = mic_source(rc);
         for (index, source) in layout.iter().enumerate() {
@@ -3233,6 +3249,33 @@ while :; do sleep 0.1 & wait $!; done
         ]));
         args.push(path.to_string_lossy().into_owned());
         checked_command(&args, 30).await.unwrap();
+    }
+    #[tokio::test]
+    async fn unity_multitrack_levels_preserve_encoded_audio() {
+        if !has_program("ffmpeg") || !has_program("ffprobe") {
+            return;
+        }
+        let dir = temp_dir();
+        let path = dir.join("recording.mp4");
+        fixture(&path, 3).await;
+        async fn audio_hash(path: &Path, stream: usize) -> Vec<u8> {
+            let mut args = strings(&["ffmpeg", "-v", "error", "-i"]);
+            args.push(path.to_string_lossy().into_owned());
+            args.extend(["-map".into(), format!("0:a:{stream}"), "-c".into(), "copy".into(), "-f".into(), "hash".into(), "-hash".into(), "sha256".into(), "-".into()]);
+            output(&args, 30).await.unwrap().stdout
+        }
+        let before = [audio_hash(&path, 0).await, audio_hash(&path, 1).await];
+        let rc = RecordingConfig {
+            audio_tracks: vec!["default_output".into(), "default_input".into()],
+            audio_tracks_mix_first: false,
+            ..Default::default()
+        };
+        apply_audio(&path, &rc).await;
+        assert_eq!(before, [audio_hash(&path, 0).await, audio_hash(&path, 1).await]);
+        let leveled = crate::media::probe_media(&path).await.unwrap();
+        assert_eq!(leveled.audio_tracks[0]["title"], "Device");
+        assert_eq!(leveled.audio_tracks[1]["title"], "Microphone");
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[tokio::test]
     async fn real_multitrack_trim_preserves_video_and_audio() {
