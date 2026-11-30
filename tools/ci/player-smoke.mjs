@@ -582,8 +582,22 @@ esac
   if (!original) assert(requests.some(url => url.includes(`proxy=${previewQuery}`)), 'browser never requested the selected preview');
   assert.equal(result.banners.trim(), '', `unexpected hard warning: ${result.banners}`);
   assert.equal(diagnostics.length, 0, JSON.stringify(diagnostics));
+  if (audioSmoke) await cdp.evaluate(`{const original=window.fetch;window.__viceSmoke.releaseTrimWave=null;window.__viceSmoke.restoreTrimWave=()=>window.fetch=original;window.fetch=(url,init)=>String(url).includes('/waveform/1')?new Promise(resolve=>{window.__viceSmoke.releaseTrimWave=()=>original(url,init).then(resolve)}):original(url,init);}`);
   await cdp.evaluate(`Array.from(document.querySelectorAll('.viewer-foot-btns button')).find(b=>b.textContent==='Trim').click()`);
   await until(() => cdp.evaluate(`document.querySelector('.trim-video')?.readyState >= 2`), 'trim video did not load');
+  if (audioSmoke) {
+    await until(() => cdp.evaluate(`document.querySelectorAll('.trim-waveform rect').length===160`), 'trim waveform did not load');
+    await until(() => cdp.evaluate(`Boolean(window.__viceSmoke.releaseTrimWave)`), 'second source waveform was not requested');
+    const earlyWave = await cdp.evaluate(`{const r=document.querySelectorAll('.trim-waveform rect');({quiet:Number(r[20].getAttribute('height')),loud:Number(r[60].getAttribute('height'))})}`);
+    assert(earlyWave.loud > earlyWave.quiet * 1.5, `first waveform should render before a delayed source: ${JSON.stringify(earlyWave)}`);
+    await cdp.evaluate(`window.__viceSmoke.releaseTrimWave()`);
+    await until(() => cdp.evaluate(`Number(document.querySelectorAll('.trim-waveform rect')[20].getAttribute('height')) > 70`), 'delayed source was not combined');
+    await cdp.evaluate(`window.__viceSmoke.restoreTrimWave()`);
+    const trimWave = await cdp.evaluate(`{const svg=document.querySelector('.trim-waveform'),rects=svg.querySelectorAll('rect');({count:document.querySelectorAll('.trim-waveform').length,pointer:getComputedStyle(svg).pointerEvents,bounds:svg.getBoundingClientRect().toJSON(),clip:svg.parentElement.getBoundingClientRect().toJSON(),color:getComputedStyle(svg).fill,first:Number(rects[20].getAttribute('height')),second:Number(rects[60].getAttribute('height'))})}`);
+    assert(trimWave.count===1 && trimWave.pointer==='none' && trimWave.first>70 && trimWave.second>70 && trimWave.bounds.height>20 && trimWave.bounds.width>100, `trim waveform must show activity from both sources without intercepting input: ${JSON.stringify(trimWave)}`);
+    if (process.env.VICE_SMOKE_TRIM_WAVEFORM_SCREENSHOT) {await cdp.evaluate(`new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))`);const image=await cdp.send('Page.captureScreenshot',{format:'png'});await fs.writeFile(process.env.VICE_SMOKE_TRIM_WAVEFORM_SCREENSHOT,Buffer.from(image.data,'base64'));}
+  }
+
   if (process.env.VICE_SMOKE_FRAME_FALLBACK === '1') {
     await cdp.evaluate(`window.__viceSmoke.canvasToDataURL=HTMLCanvasElement.prototype.toDataURL;HTMLCanvasElement.prototype.toDataURL=function(){throw new Error('simulated unavailable canvas')}`);
   }

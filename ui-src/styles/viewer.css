@@ -820,6 +820,7 @@ kbd {
 .trim-timeline {
   position: relative;
   height: 40px;
+  flex: 0 0 40px;
   display: flex;
   align-items: center;
   cursor: pointer;
@@ -841,6 +842,18 @@ kbd {
   background: var(--color-accent);
   opacity: 0.55;
 }
+
+.trim-waveform-clip { position: absolute; inset: 4px 0; overflow: hidden; pointer-events: none; }
+.trim-waveform {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  fill: var(--color-accent);
+  pointer-events: none;
+}
+.trim-waveform rect { stroke: #000; stroke-width: .5px; vector-effect: non-scaling-stroke; }
 
 .trim-hl {
   position: absolute;

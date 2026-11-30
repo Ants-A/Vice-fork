@@ -3,6 +3,7 @@ import type {Clip} from '../lib/types';
 import {t} from '../lib/i18n';
 import {audioSync} from '../lib/audioSync';
 import {formatDuration} from '../lib/format';
+import {useWaveform, Waveform} from './Waveform';
 
 const EMPTY_LEVELS: Record<number, number> = {};
 
@@ -173,28 +174,10 @@ export function ViewerAudioSources({clip, videoRef, active, currentTime, duratio
 }
 
 function SourceLevel({name, clip, index, currentTime, duration, onSeek, value, disabled, onChange}: {name: string; clip: Clip | null; index: number; currentTime: number; duration: number; onSeek: (time: number) => void; value: number; disabled: boolean; onChange: (value: number) => void}) {
-  const [peaks, setPeaks] = useState<number[]>([]);
-  useEffect(() => {
-    setPeaks([]);
-    if (!clip || clip.metadata_pending) return;
-    const abort = new AbortController();
-    const revision = new URL(clip.video_url, window.location.href).search;
-    fetch(`/api/clips/${encodeURIComponent(clip.slug)}/waveform/${index}${revision}`, {signal: abort.signal})
-      .then(response => response.ok ? response.json() : Promise.reject(new Error('waveform unavailable')))
-      .then(data => {
-        if (!abort.signal.aborted && Array.isArray(data.peaks)) {
-          setPeaks(data.peaks.slice(0, 512).map((peak: unknown) => typeof peak === 'number' && Number.isFinite(peak) ? Math.max(0, Math.min(1, peak)) : 0));
-        }
-      }).catch(() => {});
-    return () => abort.abort();
-  }, [clip?.slug, clip?.video_url, clip?.metadata_pending, index]);
+  const peaks = useWaveform(clip, index);
   const length = Number.isFinite(duration) && duration > 0 ? duration : 0;
   const time = Number.isFinite(currentTime) ? Math.max(0, Math.min(length, currentTime)) : 0;
   const progress = length ? time / length * 100 : 0;
-  const bars = useMemo(() => {
-    const peakMax = Math.max(0, ...peaks);
-    return peaks.map((peak, i) => <rect key={i} x={i + 0.16} y={50 - Math.max(2, Math.sqrt(peakMax ? peak / peakMax : 0) * 46)} width={0.68} height={Math.max(4, Math.sqrt(peakMax ? peak / peakMax : 0) * 92)} />);
-  }, [peaks]);
   const [draft, setDraft] = useState(String(value));
   const cancel = useRef(false);
   useEffect(() => { setDraft(String(value)); }, [value]);
@@ -216,9 +199,7 @@ function SourceLevel({name, clip, index, currentTime, duration, onSeek, value, d
         }} />%
     </label>
     <div className="viewer-source-wave" style={{['--wave-progress' as string]: `${progress}%`}}>
-      {peaks.length ? <svg viewBox={`0 0 ${peaks.length} 100`} preserveAspectRatio="none" aria-hidden="true">
-        {bars}
-      </svg> : <span className="viewer-source-wave-empty" aria-hidden="true" />}
+      {peaks.length ? <Waveform peaks={peaks} /> : <span className="viewer-source-wave-empty" aria-hidden="true" />}
       <span className="viewer-source-playhead" aria-hidden="true" />
       <input type="range" min="0" max={length || 1} step="0.01" value={time} disabled={!length}
         aria-label={t('viewer.waveformSeek', {name})} aria-valuetext={`${formatDuration(time)} / ${formatDuration(length)}`}

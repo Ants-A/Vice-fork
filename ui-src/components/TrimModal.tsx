@@ -18,6 +18,8 @@ import {clipTitle, type Clip, type Highlight, type WsMessage} from '../lib/types
 import {IconClose} from './Icons';
 import {InlineRename} from './InlineRename';
 import {t} from '../lib/i18n';
+import {useWaveforms, Waveform} from './Waveform';
+import {trimWaveformTracks} from '../lib/waveformTracks';
 
 /** The shortest selection a handle can leave behind. */
 const MIN_SELECTION = 0.5;
@@ -64,6 +66,10 @@ export function TrimModal({
   onOpenExternally: (clip: Clip) => void;
   onReplace: (clip: Clip, start: number, end: number, name: string | null, preview: string | null) => void;
 }) {
+  const tracks = clip?.audio_tracks ?? [];
+  const selectedTracks = trimWaveformTracks(tracks);
+  const fallbackTracks = selectedTracks.length === 1 && tracks.length > 2 ? tracks.slice(1).map(track => track.index) : [];
+  const waveform = useWaveforms(clip, selectedTracks, fallbackTracks);
   const videoRef = useRef<HTMLVideoElement>(null);
   const timelineRef = useRef<HTMLDivElement>(null);
   const [total, setTotal] = useState(0);
@@ -479,6 +485,9 @@ export function TrimModal({
               className="trim-selection"
               style={{left: `${startPct}%`, width: `${endPct - startPct}%`}}
             />
+            {waveform.length > 0 && total > 0 ? <div className="trim-waveform-clip" aria-hidden="true">
+              <Waveform peaks={waveform} className="trim-waveform" style={{width: `${100 * (clip.duration || total) / total}%`}} />
+            </div> : null}
             {highlights.map(h => (
               <div
                 key={h.id}
