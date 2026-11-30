@@ -471,8 +471,9 @@ esac
     await until(() => cdp.evaluate(`Math.abs(document.querySelector('.viewer-video').currentTime-6)<.15`), 'waveform click did not seek video');
     assert(await cdp.evaluate(`document.querySelector('.viewer-video').paused`), 'waveform seek must preserve pause');
     await until(() => cdp.evaluate(`{const w=document.querySelector('.viewer-source-wave'),r=w.getBoundingClientRect(),m=w.querySelector('.viewer-source-playhead').getBoundingClientRect();Math.abs((m.left+m.width/2)-(r.left+r.width*.75))<2}`), 'waveform playhead did not follow paused seek');
-    const visual = await cdp.evaluate(`{const w=document.querySelector('.viewer-source-wave'), p=w.querySelector('.viewer-source-playhead'),r=w.getBoundingClientRect(),m=p.getBoundingClientRect(),svg=w.querySelector('svg'),stops=svg.querySelectorAll('stop');({offset:Math.abs((m.left+m.width/2)-(r.left+r.width*.75)),marker:getComputedStyle(p).backgroundColor,gradient:svg.querySelector('g').getAttribute('fill'),stop:stops[0].getAttribute('stop-color')})}`);
-    assert(visual.offset < 2 && visual.marker === 'rgb(255, 255, 255)' && visual.gradient.startsWith('url(#') && visual.stop === '#fff', `waveform playhead or gradient incorrect: ${JSON.stringify(visual)}`);
+    const visual = await cdp.evaluate(`{const w=document.querySelector('.viewer-source-wave'),p=w.querySelector('.viewer-source-playhead'),r=w.getBoundingClientRect(),m=p.getBoundingClientRect(),bar=w.querySelector('rect'),probe=document.createElement('span');probe.style.color='var(--color-accent)';w.append(probe);const result={offset:Math.abs((m.left+m.width/2)-(r.left+r.width*.75)),marker:getComputedStyle(p).backgroundColor,bar:getComputedStyle(bar).fill,accent:getComputedStyle(probe).color,stroke:getComputedStyle(bar).stroke,background:getComputedStyle(w).backgroundImage};probe.remove();result}`);
+    assert(visual.offset < 2 && visual.marker === 'rgb(255, 255, 255)' && visual.bar === visual.accent && visual.stroke === 'rgb(0, 0, 0)' && visual.background.startsWith('linear-gradient('), `waveform colors or playhead incorrect: ${JSON.stringify(visual)}`);
+    if (process.env.VICE_SMOKE_WAVEFORM_SCREENSHOT) { const image = await cdp.send('Page.captureScreenshot', {format:'png'}); await fs.writeFile(process.env.VICE_SMOKE_WAVEFORM_SCREENSHOT, Buffer.from(image.data, 'base64')); }
     await cdp.evaluate(`document.querySelector('.viewer-source-wave input[type=range]').focus()`);
     await cdp.send('Input.dispatchKeyEvent',{type:'keyDown',key:'Home',code:'Home',windowsVirtualKeyCode:36});
     await cdp.send('Input.dispatchKeyEvent',{type:'keyUp',key:'Home',code:'Home',windowsVirtualKeyCode:36});
@@ -537,6 +538,8 @@ esac
   if (process.env.VICE_SMOKE_MEDIA_DELAY === '1') {
     await until(() => cdp.evaluate(`!document.querySelector('.viewer-timebadge')?.textContent.includes('Buffering video')`), 'loading status did not clear once playback started');
   }
+  await cdp.evaluate(`void document.querySelector('.viewer-video').play().catch(()=>{})`);
+  await until(() => cdp.evaluate(`!document.querySelector('.viewer-video').paused`), 'video did not resume before playback control check');
   const stage = await cdp.evaluate(`(()=>{const r=document.querySelector('.viewer-stage').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);
   await cdp.send('Input.dispatchMouseEvent', {type: 'mouseMoved', ...stage});
   await delay(400);

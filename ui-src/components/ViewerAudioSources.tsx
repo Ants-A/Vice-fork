@@ -1,4 +1,4 @@
-import {useEffect, useId, useMemo, useRef, useState, type RefObject} from 'react';
+import {useEffect, useMemo, useRef, useState, type RefObject} from 'react';
 import type {Clip} from '../lib/types';
 import {t} from '../lib/i18n';
 import {audioSync} from '../lib/audioSync';
@@ -188,7 +188,6 @@ function SourceLevel({name, clip, index, currentTime, duration, onSeek, value, d
       }).catch(() => {});
     return () => abort.abort();
   }, [clip?.slug, clip?.video_url, clip?.metadata_pending, index]);
-  const gradientId = useId();
   const length = Number.isFinite(duration) && duration > 0 ? duration : 0;
   const time = Number.isFinite(currentTime) ? Math.max(0, Math.min(length, currentTime)) : 0;
   const progress = length ? time / length * 100 : 0;
@@ -218,11 +217,7 @@ function SourceLevel({name, clip, index, currentTime, duration, onSeek, value, d
     </label>
     <div className="viewer-source-wave" style={{['--wave-progress' as string]: `${progress}%`}}>
       {peaks.length ? <svg viewBox={`0 0 ${peaks.length} 100`} preserveAspectRatio="none" aria-hidden="true">
-        <defs><linearGradient id={gradientId} x1="0" x2="1" y1="0" y2="0">
-          <stop offset={`${progress}%`} stopColor="#fff" />
-          <stop offset={`${progress}%`} stopColor="var(--color-text-secondary)" />
-        </linearGradient></defs>
-        <g fill={`url(#${gradientId})`}>{bars}</g>
+        {bars}
       </svg> : <span className="viewer-source-wave-empty" aria-hidden="true" />}
       <span className="viewer-source-playhead" aria-hidden="true" />
       <input type="range" min="0" max={length || 1} step="0.01" value={time} disabled={!length}

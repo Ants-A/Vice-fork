@@ -1231,8 +1231,8 @@ kbd {
 .viewer-sources { padding: 18px 0 14px; display: grid; gap: 10px; }
 .viewer-source { display: grid; grid-template-columns: minmax(70px, 140px) 70px minmax(100px, 1fr); align-items: center; gap: 16px; padding: 12px 14px; border: 1px solid var(--border, #383838); border-radius: 10px; background: rgba(255,255,255,.035); }
 .viewer-source-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.viewer-source-wave { position: relative; height: 38px; min-width: 0; overflow: hidden; border-radius: 6px; background: linear-gradient(to right, var(--color-accent) var(--wave-progress), var(--vice-surface-high) var(--wave-progress)); }
-.viewer-source-wave svg { position: absolute; inset: 5px 0; width: 100%; height: calc(100% - 10px); pointer-events: none; }
+.viewer-source-wave { position: relative; height: 38px; min-width: 0; overflow: hidden; border-radius: 6px; background: linear-gradient(to right, color-mix(in srgb, var(--color-accent) 40%, #000) var(--wave-progress), var(--vice-surface-high) var(--wave-progress)); }
+.viewer-source-wave svg { position: absolute; inset: 5px 0; width: 100%; height: calc(100% - 10px); fill: var(--color-accent); pointer-events: none; }
 .viewer-source-wave svg rect { stroke: #000; stroke-width: .5px; vector-effect: non-scaling-stroke; }
 .viewer-source-wave-empty { position: absolute; left: 0; right: 0; top: 50%; height: 1px; background: var(--color-text-secondary); opacity: .5; }
 .viewer-source-playhead { position: absolute; top: 0; bottom: 0; left: var(--wave-progress); width: 3px; transform: translateX(-50%); background: #fff; pointer-events: none; }

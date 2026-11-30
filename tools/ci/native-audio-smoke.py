@@ -56,7 +56,7 @@ script = r'''(() => {
     if (seek && !seek.disabled && wave?.querySelectorAll('rect').length === 160) {
       const rect = wave.getBoundingClientRect();
       s.waveform = {bars: wave.querySelectorAll('rect').length, width: rect.width, height: rect.height,
-        gradient: wave.querySelector('g').getAttribute('fill'), stop: wave.querySelector('stop').getAttribute('stop-color')};
+        stroke: getComputedStyle(wave.querySelector('rect')).stroke};
       video.pause();
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(seek, '4');
       seek.dispatchEvent(new Event('input', {bubbles: true}));
@@ -68,7 +68,9 @@ script = r'''(() => {
     const bounds = wrapper.getBoundingClientRect(), point = marker.getBoundingClientRect();
     const offset = Math.abs(point.left + point.width / 2 - bounds.left - bounds.width * .25);
     if (offset < 2) {
-      s.seek = {paused: video.paused, offset, color: getComputedStyle(marker).backgroundColor};
+      const probe = document.createElement('span'); probe.style.color = 'var(--color-accent)'; wrapper.append(probe);
+      const accent = getComputedStyle(probe).color; probe.remove();
+      s.seek = {paused: video.paused, offset, color: getComputedStyle(marker).backgroundColor, fill: getComputedStyle(wrapper.querySelector('svg rect')).fill, accent, background: getComputedStyle(wrapper).backgroundImage};
       const input = document.querySelector('.viewer-source-percent input');
       const set = value => { input.focus(); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value); input.dispatchEvent(new Event('input', {bubbles: true})); input.blur(); };
       set(__LEVEL__);
@@ -125,4 +127,4 @@ gain_ok = level != 400 or rapid or (result.get('gain') == 4 and sum(x['rms'] > .
 expected = '99' if rapid else str(level)
 wave = result.get('waveform', {})
 seek = result.get('seek', {})
-sys.exit(0 if seek.get('paused') and seek.get('offset', 99) < 2 and seek.get('color') == 'rgb(255, 255, 255)' and wave.get('gradient', '').startswith('url(#') and wave.get('stop') == '#fff' and result.get('rangeValue') == expected and result.get('percentValue') == expected and wave.get('bars') == 160 and wave.get('width', 0) > 100 and wave.get('height', 0) > 0 and result.get('stage') == 4 and len(samples) >= 10 and frozen <= 1 and gain_ok else 1)
+sys.exit(0 if seek.get('paused') and seek.get('offset', 99) < 2 and seek.get('color') == 'rgb(255, 255, 255)' and seek.get('fill') == seek.get('accent') and seek.get('background', '').startswith('linear-gradient(') and wave.get('stroke') == 'rgb(0, 0, 0)' and result.get('rangeValue') == expected and result.get('percentValue') == expected and wave.get('bars') == 160 and wave.get('width', 0) > 100 and wave.get('height', 0) > 0 and result.get('stage') == 4 and len(samples) >= 10 and frozen <= 1 and gain_ok else 1)
