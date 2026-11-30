@@ -51,14 +51,29 @@ script = r'''(() => {
   }
   const video = document.querySelector('.viewer-video');
   if (s.stage === 2 && video?.readyState >= 2 && video.currentTime > .5) {
-    const input = document.querySelector('.viewer-source input[type=range]');
     const wave = document.querySelector('.viewer-source-wave svg');
-    if (input && !input.disabled && wave?.querySelectorAll('rect').length === 160) {
+    const seek = document.querySelector('.viewer-source-wave input[type=range]');
+    if (seek && !seek.disabled && wave?.querySelectorAll('rect').length === 160) {
       const rect = wave.getBoundingClientRect();
-      s.waveform = {bars: wave.querySelectorAll('rect').length, width: rect.width, height: rect.height};
-      const set = value => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value); input.dispatchEvent(new Event('input', {bubbles: true})); };
+      s.waveform = {bars: wave.querySelectorAll('rect').length, width: rect.width, height: rect.height,
+        gradient: wave.querySelector('g').getAttribute('fill'), stop: wave.querySelector('stop').getAttribute('stop-color')};
+      video.pause();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(seek, '4');
+      seek.dispatchEvent(new Event('input', {bubbles: true}));
+      s.stage = 2.5;
+    }
+  }
+  if (s.stage === 2.5 && video?.paused && Math.abs(video.currentTime - 4) < .15) {
+    const wrapper = document.querySelector('.viewer-source-wave'), marker = wrapper.querySelector('.viewer-source-playhead');
+    const bounds = wrapper.getBoundingClientRect(), point = marker.getBoundingClientRect();
+    const offset = Math.abs(point.left + point.width / 2 - bounds.left - bounds.width * .25);
+    if (offset < 2) {
+      s.seek = {paused: video.paused, offset, color: getComputedStyle(marker).backgroundColor};
+      const input = document.querySelector('.viewer-source-percent input');
+      const set = value => { input.focus(); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value); input.dispatchEvent(new Event('input', {bubbles: true})); input.blur(); };
       set(__LEVEL__);
       if (__RAPID__) setTimeout(() => set('99'), 10);
+      void video.play().catch(() => {});
       s.started = performance.now(); s.stage = 3;
     }
   }
@@ -67,7 +82,7 @@ script = r'''(() => {
     window.testAnalyser?.getFloatTimeDomainData(data);
     s.samples.push({time: video.currentTime, rms: Math.sqrt(data.reduce((sum, x) => sum + x*x, 0) / data.length)});
     s.gain = window.testGain?.gain.value;
-    s.rangeValue = document.querySelector('.viewer-source input[type=range]')?.value;
+    s.rangeValue = document.querySelector('.viewer-source-percent input')?.value;
     s.percentValue = document.querySelector('.viewer-source-percent input')?.value;
     if (performance.now() - s.started > 7000) s.stage = 4;
   }
@@ -109,4 +124,5 @@ frozen = sum(b['time'] - a['time'] < .05 for a, b in zip(samples, samples[1:]))
 gain_ok = level != 400 or rapid or (result.get('gain') == 4 and sum(x['rms'] > .01 for x in samples[3:]) >= len(samples[3:]) * .9)
 expected = '99' if rapid else str(level)
 wave = result.get('waveform', {})
-sys.exit(0 if result.get('rangeValue') == expected and result.get('percentValue') == expected and wave.get('bars') == 160 and wave.get('width', 0) > 100 and wave.get('height', 0) > 0 and result.get('stage') == 4 and len(samples) >= 10 and frozen <= 1 and gain_ok else 1)
+seek = result.get('seek', {})
+sys.exit(0 if seek.get('paused') and seek.get('offset', 99) < 2 and seek.get('color') == 'rgb(255, 255, 255)' and wave.get('gradient', '').startswith('url(#') and wave.get('stop') == '#fff' and result.get('rangeValue') == expected and result.get('percentValue') == expected and wave.get('bars') == 160 and wave.get('width', 0) > 100 and wave.get('height', 0) > 0 and result.get('stage') == 4 and len(samples) >= 10 and frozen <= 1 and gain_ok else 1)

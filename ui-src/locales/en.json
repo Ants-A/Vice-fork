@@ -328,6 +328,7 @@
     "audioUnavailable": "Individual audio controls are unavailable. Playing the original audio.",
     "audioLoading": "Preparing audio controls…",
     "audioStalled": "Audio source buffering. Playing the original audio until it recovers.",
+    "waveformSeek": "Seek {name} waveform",
     "soundSources": "Sound sources",
     "audioVolumePercent": "{name} volume percentage",
     "singleAudioHelp": "This recording has one audio track. For separate sources in future recordings, enable desktop audio and microphone capture in Settings → Audio, then add Default output under Separate audio tracks and save.",

@@ -775,7 +775,7 @@ export function Viewer(props: ViewerProps) {
               ))}
             </div>
 
-            <ViewerAudioSources clip={clip} videoRef={videoRef} active={open && !trimOpen} volume={volume} muted={muted} onReadyChange={setSourceAudioReady} onNativeLevelChange={setNativeSourceLevel} onAudioSettings={props.onAudioSettings} />
+            <ViewerAudioSources clip={clip} videoRef={videoRef} active={open && !trimOpen} currentTime={position.current} duration={duration} onSeek={time => seekTo(videoRef.current, time, true)} volume={volume} muted={muted} onReadyChange={setSourceAudioReady} onNativeLevelChange={setNativeSourceLevel} onAudioSettings={props.onAudioSettings} />
             <div hidden>
             <div className="viewer-hl-head">
               <span className="eyebrow">{t('viewer.highlightsHeading')}</span>

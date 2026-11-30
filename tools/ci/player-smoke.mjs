@@ -359,7 +359,7 @@ esac
     throw new Error('AUDIO_GUIDE_SMOKE_PASSED');
   }
   if (process.env.VICE_SMOKE_AUDIO_DELAY === '1') {
-    await until(() => cdp.evaluate(`document.querySelectorAll('.viewer-source input[type=range]:disabled').length===2`), 'audio loading status did not appear');
+    await until(() => cdp.evaluate(`document.querySelectorAll('.viewer-source-percent input:disabled').length===2`), 'audio loading status did not appear');
     await cdp.evaluate(`document.querySelector('.player-volume button').click()`);
     assert(await cdp.evaluate(`!document.querySelector('.viewer-video').muted`), 'native audio must remain available while source requests are delayed');
     await cdp.evaluate(`document.querySelector('.player-volume button').click()`);
@@ -382,36 +382,38 @@ esac
   if (!original) await until(() => cdp.evaluate(`window.__viceSmoke.bufferObserved`), 'buffered timeline never became visible');
   assert.equal(await cdp.evaluate(`document.querySelectorAll('.video-buffering').length`), 0, 'buffering overlay must be absent');
   await until(() => cdp.evaluate(`(()=>{const v=document.querySelector('.viewer-video');return Boolean(v&&${original ? "!v.currentSrc.includes('proxy=')" : "v.currentSrc.includes('proxy=" + previewQuery + "')"}&&v.videoWidth>0&&v.currentTime>0&&!v.paused&&!v.error);})()`), 'WebM fallback never reached active video playback', 60000);
+  const firstFrameMs = Date.now() - openedAt;
+  const initialCache = !original ? await fs.readdir(path.join(root, 'cache/proxies')) : [];
   if (process.env.VICE_SMOKE_AUDIO_RAPID === '1') {
-    await until(() => cdp.evaluate(`document.querySelector('.viewer-source input[type=range]') && !document.querySelector('.viewer-source input[type=range]').disabled`), 'single source control missing');
+    await until(() => cdp.evaluate(`document.querySelector('.viewer-source-percent input') && !document.querySelector('.viewer-source-percent input').disabled`), 'single source control missing');
     await cdp.evaluate(`document.querySelector('.player-volume button').click()`);
-    await cdp.evaluate(`{const slider=document.querySelector('.viewer-source input[type=range]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'400');slider.dispatchEvent(new Event('input',{bubbles:true}));}`);
+    await cdp.evaluate(`{const slider=document.querySelector('.viewer-source-percent input');slider.focus();Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'400');slider.dispatchEvent(new Event('input',{bubbles:true}));if(slider.closest('.viewer-source-percent'))slider.blur();}`);
     await until(() => cdp.evaluate(`window.__viceSmoke.audio.length===1`), 'boost extraction did not start');
-    await cdp.evaluate(`{const slider=document.querySelector('.viewer-source input[type=range]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'99');slider.dispatchEvent(new Event('input',{bubbles:true}));}`);
+    await cdp.evaluate(`{const slider=document.querySelector('.viewer-source-percent input');slider.focus();Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'99');slider.dispatchEvent(new Event('input',{bubbles:true}));if(slider.closest('.viewer-source-percent'))slider.blur();}`);
     await until(() => cdp.evaluate(`!document.querySelector('.viewer-video').muted && Math.abs(document.querySelector('.viewer-video').volume-0.99)<0.001`), 'rapid return did not restore native audio');
     await delay(4500);
     assert(await cdp.evaluate(`!document.querySelector('.viewer-video').muted && !document.querySelector('.viewer-video').paused && window.__viceSmoke.audio[0].paused`), 'late extraction interrupted native audio or leaked playback');
-    await cdp.evaluate(`{const slider=document.querySelector('.viewer-source input[type=range]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'0');slider.dispatchEvent(new Event('input',{bubbles:true}));}`);
+    await cdp.evaluate(`{const slider=document.querySelector('.viewer-source-percent input');slider.focus();Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'0');slider.dispatchEvent(new Event('input',{bubbles:true}));if(slider.closest('.viewer-source-percent'))slider.blur();}`);
     await until(() => cdp.evaluate(`document.querySelector('.viewer-video').volume===0`), 'first clip did not reach zero volume');
     const oldSource = await cdp.evaluate(`document.querySelector('.viewer-video').getAttribute('src')`);
     await cdp.evaluate(`document.querySelector('button[aria-label="Next clip"]').click()`);
-    await until(() => cdp.evaluate(`document.querySelector('.viewer-video').getAttribute('src')!==${JSON.stringify(oldSource)} && document.querySelector('.viewer-source input[type=range]')?.value==='100'`), 'next clip did not reset the source level');
+    await until(() => cdp.evaluate(`document.querySelector('.viewer-video').getAttribute('src')!==${JSON.stringify(oldSource)} && document.querySelector('.viewer-source-percent input')?.value==='100'`), 'next clip did not reset the source level');
     await until(() => cdp.evaluate(`document.querySelector('.viewer-video').volume===1`), 'previous clip volume leaked into the next clip');
     await cdp.evaluate(`document.querySelector('button[aria-label="Previous clip"]').click()`);
-    await until(() => cdp.evaluate(`new URL(document.querySelector('.viewer-video').getAttribute('src'),location.href).pathname===new URL(${JSON.stringify(oldSource)},location.href).pathname && document.querySelector('.viewer-source input[type=range]')?.value==='100'`), 'returning to the first clip restored a stale source level');
+    await until(() => cdp.evaluate(`new URL(document.querySelector('.viewer-video').getAttribute('src'),location.href).pathname===new URL(${JSON.stringify(oldSource)},location.href).pathname && document.querySelector('.viewer-source-percent input')?.value==='100'`), 'returning to the first clip restored a stale source level');
     throw new Error('AUDIO_RAPID_SMOKE_PASSED');
   }
   if (process.env.VICE_SMOKE_AUDIO_FAILURE === '1') {
-    await until(() => cdp.evaluate(`document.querySelector('.viewer-source input[type=range]') && !document.querySelector('.viewer-source input[type=range]').disabled`), 'single source control missing');
-    await cdp.evaluate(`{const slider=document.querySelector('.viewer-source input[type=range]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'400');slider.dispatchEvent(new Event('input',{bubbles:true}));}`);
+    await until(() => cdp.evaluate(`document.querySelector('.viewer-source-percent input') && !document.querySelector('.viewer-source-percent input').disabled`), 'single source control missing');
+    await cdp.evaluate(`{const slider=document.querySelector('.viewer-source-percent input');slider.focus();Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'400');slider.dispatchEvent(new Event('input',{bubbles:true}));if(slider.closest('.viewer-source-percent'))slider.blur();}`);
     await until(() => cdp.evaluate(`document.querySelector('.viewer-sources [role=status]')?.textContent.includes('unavailable')`), 'source extraction failure was not reported');
-    assert(await cdp.evaluate(`!document.querySelector('.viewer-source input[type=range]').disabled`), 'single source control must remain editable after failure');
-    await cdp.evaluate(`{const slider=document.querySelector('.viewer-source input[type=range]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'99');slider.dispatchEvent(new Event('input',{bubbles:true}));}`);
+    assert(await cdp.evaluate(`!document.querySelector('.viewer-source-percent input').disabled`), 'single source control must remain editable after failure');
+    await cdp.evaluate(`{const slider=document.querySelector('.viewer-source-percent input');slider.focus();Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'99');slider.dispatchEvent(new Event('input',{bubbles:true}));if(slider.closest('.viewer-source-percent'))slider.blur();}`);
     await until(() => cdp.evaluate(`Math.abs(document.querySelector('.viewer-video').volume-0.99)<0.001`), 'single source could not return to native volume after failure');
     throw new Error('AUDIO_FAILURE_SMOKE_PASSED');
   }
   if (process.env.VICE_SMOKE_AUDIO_CONTINUITY === '1') {
-    await until(() => cdp.evaluate(`!document.querySelector('.viewer-source input[type=range]')?.disabled`), 'single audio control did not become ready');
+    await until(() => cdp.evaluate(`!document.querySelector('.viewer-source-percent input')?.disabled`), 'single audio control did not become ready');
     assert.equal(await cdp.evaluate(`window.__viceSmoke.audio.length`), 0, 'single track should use video audio directly');
     await cdp.evaluate(`document.querySelector('.player-volume button').click()`);
     await cdp.evaluate(`{const v=document.querySelector('.viewer-video');v.currentTime=1;window.__viceSmoke.audioPauses=0;window.__viceSmoke.audioSeeks=0;window.__viceSmoke.rateChanges=0;v.addEventListener('pause',()=>window.__viceSmoke.audioPauses++);v.addEventListener('seeking',()=>window.__viceSmoke.audioSeeks++);v.addEventListener('ratechange',()=>window.__viceSmoke.rateChanges++);v.play();}`);
@@ -422,24 +424,24 @@ esac
     assert(waveform.filter(level => level < 0.002).length <= 5, `audio waveform dropped out: ${JSON.stringify(waveform)}`);
     const result = await cdp.evaluate(`({time:document.querySelector('.viewer-video').currentTime,paused:document.querySelector('.viewer-video').paused,pauses:window.__viceSmoke.audioPauses,seeks:window.__viceSmoke.audioSeeks,rates:window.__viceSmoke.rateChanges})`);
     assert(!result.paused && result.pauses===before.pauses && result.seeks===before.seeks && result.rates===before.rates && result.time-start>19, `native audio lost continuity: ${JSON.stringify(result)}`);
-    await cdp.evaluate(`{const slider=document.querySelector('.viewer-source input[type=range]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'99');slider.dispatchEvent(new Event('input',{bubbles:true}));}`);
+    await cdp.evaluate(`{const slider=document.querySelector('.viewer-source-percent input');slider.focus();Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'99');slider.dispatchEvent(new Event('input',{bubbles:true}));if(slider.closest('.viewer-source-percent'))slider.blur();}`);
     await until(() => cdp.evaluate(`Math.abs(document.querySelector('.viewer-video').volume-0.99)<0.001`), '99% must use native video volume');
     assert.equal(await cdp.evaluate(`window.__viceSmoke.audio.length`), 0, '99% must not create a media source graph');
-    await cdp.evaluate(`{const slider=document.querySelector('.viewer-source input[type=range]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'0');slider.dispatchEvent(new Event('input',{bubbles:true}));}`);
+    await cdp.evaluate(`{const slider=document.querySelector('.viewer-source-percent input');slider.focus();Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'0');slider.dispatchEvent(new Event('input',{bubbles:true}));if(slider.closest('.viewer-source-percent'))slider.blur();}`);
     await until(() => cdp.evaluate(`document.querySelector('.viewer-video').volume===0`), '0% must silence native video');
-    await cdp.evaluate(`{const slider=document.querySelector('.viewer-source input[type=range]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'100');slider.dispatchEvent(new Event('input',{bubbles:true}));}`);
+    await cdp.evaluate(`{const slider=document.querySelector('.viewer-source-percent input');slider.focus();Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'100');slider.dispatchEvent(new Event('input',{bubbles:true}));if(slider.closest('.viewer-source-percent'))slider.blur();}`);
     await until(() => cdp.evaluate(`document.querySelector('.viewer-video').volume===1`), '100% must restore native video');
     assert.equal(await cdp.evaluate(`window.__viceSmoke.audio.length`), 0, '0–100% must not create a media source graph');
-    await cdp.evaluate(`{const slider=document.querySelector('.viewer-source input[type=range]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'99');slider.dispatchEvent(new Event('input',{bubbles:true}));}`);
+    await cdp.evaluate(`{const slider=document.querySelector('.viewer-source-percent input');slider.focus();Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'99');slider.dispatchEvent(new Event('input',{bubbles:true}));if(slider.closest('.viewer-source-percent'))slider.blur();}`);
     await until(() => cdp.evaluate(`Math.abs(document.querySelector('.viewer-video').volume-0.99)<0.001`), '99% must restore native video');
-    await cdp.evaluate(`{const slider=document.querySelector('.player-volume-range');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'0.5');slider.dispatchEvent(new Event('input',{bubbles:true}));}`);
+    await cdp.evaluate(`{const slider=document.querySelector('.player-volume-range');slider.focus();Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'0.5');slider.dispatchEvent(new Event('input',{bubbles:true}));if(slider.closest('.viewer-source-percent'))slider.blur();}`);
     await until(() => cdp.evaluate(`Math.abs(document.querySelector('.viewer-video').volume-0.495)<0.001`), 'master and source volume must multiply');
-    await cdp.evaluate(`{const slider=document.querySelector('.player-volume-range');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'1');slider.dispatchEvent(new Event('input',{bubbles:true}));}`);
-    await cdp.evaluate(`{const slider=document.querySelector('.viewer-source input[type=range]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'400');slider.dispatchEvent(new Event('input',{bubbles:true}));}`);
-    await until(() => cdp.evaluate(`window.__viceSmoke.audio.length===1 && !document.querySelector('.viewer-source input[type=range]').disabled`), 'boost did not load extracted audio');
+    await cdp.evaluate(`{const slider=document.querySelector('.player-volume-range');slider.focus();Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'1');slider.dispatchEvent(new Event('input',{bubbles:true}));if(slider.closest('.viewer-source-percent'))slider.blur();}`);
+    await cdp.evaluate(`{const slider=document.querySelector('.viewer-source-percent input');slider.focus();Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'400');slider.dispatchEvent(new Event('input',{bubbles:true}));if(slider.closest('.viewer-source-percent'))slider.blur();}`);
+    await until(() => cdp.evaluate(`window.__viceSmoke.audio.length===1 && !document.querySelector('.viewer-source-percent input').disabled`), 'boost did not load extracted audio');
     assert(await cdp.evaluate(`window.__viceSmoke.audio[0]!==document.querySelector('.viewer-video')`), 'boost must not bind the video element to Web Audio');
     await until(() => cdp.evaluate(`document.querySelector('.viewer-video').muted && window.__viceSmoke.gains.at(-1)?.gain.value===4`), 'boost gain was not applied');
-    await cdp.evaluate(`{const slider=document.querySelector('.viewer-source input[type=range]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'99');slider.dispatchEvent(new Event('input',{bubbles:true}));}`);
+    await cdp.evaluate(`{const slider=document.querySelector('.viewer-source-percent input');slider.focus();Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'99');slider.dispatchEvent(new Event('input',{bubbles:true}));if(slider.closest('.viewer-source-percent'))slider.blur();}`);
     await until(() => cdp.evaluate(`!document.querySelector('.viewer-video').muted && Math.abs(document.querySelector('.viewer-video').volume-0.99)<0.001 && window.__viceSmoke.audio[0].paused`), 'returning to 99% must restore native audio');
     await cdp.evaluate(`document.querySelector('.player-volume button').click()`);
     assert(await cdp.evaluate(`document.querySelector('.viewer-video').muted`), 'master mute must silence native video');
@@ -448,7 +450,7 @@ esac
     throw new Error('AUDIO_CONTINUITY_SMOKE_PASSED');
   }
   if (audioSmoke) {
-    await until(() => cdp.evaluate(`document.querySelectorAll('.viewer-source input[type=range]:not(:disabled)').length === 2`), 'separate audio streams did not become ready', 30000);
+    await until(() => cdp.evaluate(`document.querySelectorAll('.viewer-source-percent input:not(:disabled)').length === 2`), 'separate audio streams did not become ready', 30000);
     await until(() => cdp.evaluate(`Array.from(document.querySelectorAll('.viewer-source-wave svg')).length === 2 && Array.from(document.querySelectorAll('.viewer-source-wave svg')).every(svg=>svg.querySelectorAll('rect').length===160)`), 'per-track waveforms did not load', 30000);
     const waves = await cdp.evaluate(`Array.from(document.querySelectorAll('.viewer-source-wave svg')).map(svg=>Array.from(svg.querySelectorAll('rect')).map(rect=>Number(rect.getAttribute('height'))))`);
     assert(waves.every(wave => Math.max(...wave) > Math.min(...wave) * 1.5), 'waveform must depict changing source amplitude');
@@ -461,29 +463,46 @@ esac
     await until(() => cdp.evaluate(`document.querySelectorAll('.viewer-source-wave svg').length===2`), 'waveforms did not load when metadata became ready', 30000);
     assert.equal(await cdp.evaluate(`window.__viceSmoke.waveformRequests`), 2, 'one waveform request per track should follow metadata readiness');
     await cdp.evaluate(`window.__viceSmoke.restoreWaveformFetch()`);
+    await cdp.evaluate(`document.querySelector('.viewer-video').pause()`);
+    const wavePoint = await cdp.evaluate(`{const r=document.querySelector('.viewer-source-wave').getBoundingClientRect();({x:r.left+r.width*.75,y:r.top+r.height/2})}`);
+    await cdp.send('Input.dispatchMouseEvent',{type:'mouseMoved',...wavePoint});
+    await cdp.send('Input.dispatchMouseEvent',{type:'mousePressed',...wavePoint,button:'left',clickCount:1});
+    await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',...wavePoint,button:'left',clickCount:1});
+    await until(() => cdp.evaluate(`Math.abs(document.querySelector('.viewer-video').currentTime-6)<.15`), 'waveform click did not seek video');
+    assert(await cdp.evaluate(`document.querySelector('.viewer-video').paused`), 'waveform seek must preserve pause');
+    await until(() => cdp.evaluate(`{const w=document.querySelector('.viewer-source-wave'),r=w.getBoundingClientRect(),m=w.querySelector('.viewer-source-playhead').getBoundingClientRect();Math.abs((m.left+m.width/2)-(r.left+r.width*.75))<2}`), 'waveform playhead did not follow paused seek');
+    const visual = await cdp.evaluate(`{const w=document.querySelector('.viewer-source-wave'), p=w.querySelector('.viewer-source-playhead'),r=w.getBoundingClientRect(),m=p.getBoundingClientRect(),svg=w.querySelector('svg'),stops=svg.querySelectorAll('stop');({offset:Math.abs((m.left+m.width/2)-(r.left+r.width*.75)),marker:getComputedStyle(p).backgroundColor,gradient:svg.querySelector('g').getAttribute('fill'),stop:stops[0].getAttribute('stop-color')})}`);
+    assert(visual.offset < 2 && visual.marker === 'rgb(255, 255, 255)' && visual.gradient.startsWith('url(#') && visual.stop === '#fff', `waveform playhead or gradient incorrect: ${JSON.stringify(visual)}`);
+    await cdp.evaluate(`document.querySelector('.viewer-source-wave input[type=range]').focus()`);
+    await cdp.send('Input.dispatchKeyEvent',{type:'keyDown',key:'Home',code:'Home',windowsVirtualKeyCode:36});
+    await cdp.send('Input.dispatchKeyEvent',{type:'keyUp',key:'Home',code:'Home',windowsVirtualKeyCode:36});
+    await until(() => cdp.evaluate(`document.querySelector('.viewer-video').currentTime < .1`), 'waveform Home key did not seek to start');
+    assert(await cdp.evaluate(`document.querySelector('.viewer-video').paused`), 'keyboard seek must preserve pause');
+    await cdp.evaluate(`void document.querySelector('.viewer-video').play().catch(()=>{})`);
 
-    const initialLevels = await cdp.evaluate(`Array.from(document.querySelectorAll('.viewer-source input[type=range]')).map(i=>Number(i.value))`);
+
+    const initialLevels = await cdp.evaluate(`Array.from(document.querySelectorAll('.viewer-source-percent input')).map(i=>Number(i.value))`);
     assert.deepEqual(initialLevels, [100, 100], 'audio sources should start at 100%');
-    await cdp.evaluate(`{const inputs=document.querySelectorAll('.viewer-source input[type=range]');for(const [i,value] of [[0,400],[1,50]]){Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(inputs[i],value);inputs[i].dispatchEvent(new Event('input',{bubbles:true}));}}`);
-    await until(() => cdp.evaluate(`Array.from(document.querySelectorAll('.viewer-source input[type=range]')).map(i=>Number(i.value)).join(',')==='400,50'`), 'independent source sliders did not update');
+    await cdp.evaluate(`{const inputs=document.querySelectorAll('.viewer-source-percent input');for(const [i,value] of [[0,400],[1,50]]){inputs[i].focus();Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(inputs[i],value);inputs[i].dispatchEvent(new Event('input',{bubbles:true}));inputs[i].blur();}}`);
+    await until(() => cdp.evaluate(`Array.from(document.querySelectorAll('.viewer-source-percent input')).map(i=>Number(i.value)).join(',')==='400,50'`), 'independent source levels did not update');
     const percent = `.viewer-source-percent input`;
     await cdp.evaluate(`document.querySelectorAll('.viewer-source-percent')[1].click()`);
     assert(await cdp.evaluate(`document.activeElement === document.querySelectorAll('${percent}')[1]`), 'clicking the percentage must focus the editor');
     await cdp.send('Input.insertText', {text:'999'});
     await cdp.send('Input.dispatchKeyEvent', {type:'keyDown', key:'Enter', code:'Enter', windowsVirtualKeyCode:13});
     await cdp.send('Input.dispatchKeyEvent', {type:'keyUp', key:'Enter', code:'Enter', windowsVirtualKeyCode:13});
-    await until(() => cdp.evaluate(`document.querySelectorAll('.viewer-source input[type=range]')[1].value==='400'`), 'typed volume did not clamp to 400%');
+    await until(() => cdp.evaluate(`document.querySelectorAll('.viewer-source-percent input')[1].value==='400'`), 'typed volume did not clamp to 400%');
     await cdp.evaluate(`document.querySelectorAll('${percent}')[1].focus()`);
     await cdp.send('Input.insertText', {text:'50'});
     await cdp.send('Input.dispatchKeyEvent', {type:'keyDown', key:'Enter', code:'Enter', windowsVirtualKeyCode:13});
     await cdp.send('Input.dispatchKeyEvent', {type:'keyUp', key:'Enter', code:'Enter', windowsVirtualKeyCode:13});
-    await until(() => cdp.evaluate(`document.querySelectorAll('.viewer-source input[type=range]')[1].value==='50'`), 'typed percentage did not update slider');
+    await until(() => cdp.evaluate(`document.querySelectorAll('.viewer-source-percent input')[1].value==='50'`), 'typed percentage did not update level');
     const audioClip = await (await fetch(`${base}/api/clips/smoke`)).json();
     const nodeCount = await cdp.evaluate(`window.__viceSmoke.gains.length`);
     await cdp.evaluate(`window.__viceSmoke.socket.onmessage({data:JSON.stringify({type:'clip_saved',clip:{...${JSON.stringify(audioClip)},views:999}})})`);
     await delay(400);
     assert.equal(await cdp.evaluate(`window.__viceSmoke.gains.length`), nodeCount, 'metadata updates must not recreate audio sources');
-    await cdp.evaluate(`{const video=document.querySelector('.viewer-video');video.currentTime=1;video.play();}`);
+    await cdp.evaluate(`{const video=document.querySelector('.viewer-video');video.currentTime=1;void video.play().catch(()=>{});}`);
     await until(() => cdp.evaluate(`window.__viceSmoke.audio.slice(-2).every(a=>!a.paused)`), 'sources did not start', 5000);
     await cdp.evaluate(`document.querySelector('.viewer-video').dispatchEvent(new Event('waiting'))`);
     await until(() => cdp.evaluate(`window.__viceSmoke.audio.slice(-2).every(a=>a.paused)`), 'sources did not pause on buffering');
@@ -515,7 +534,6 @@ esac
     await until(() => cdp.evaluate(`{const g=window.__viceSmoke.gains.slice(-2).map(n=>n.gain.value);g.length===2&&g[0]>0&&Math.abs(g[0]/g[1]-8)<0.01}`), 'independent gains did not apply 400% and 50%', 5000);
     if (process.env.VICE_SMOKE_AUDIO_DELAY === '1') throw new Error('AUDIO_DELAY_SMOKE_PASSED');
   }
-  const firstFrameMs = Date.now() - openedAt;
   if (process.env.VICE_SMOKE_MEDIA_DELAY === '1') {
     await until(() => cdp.evaluate(`!document.querySelector('.viewer-timebadge')?.textContent.includes('Buffering video')`), 'loading status did not clear once playback started');
   }
@@ -536,11 +554,10 @@ esac
     assert.equal(await cdp.evaluate(`Array.from(document.querySelectorAll('video.clip-preview')).some(v => v.getAttribute('src'))`), false, 'hover players must release downloads when the viewer opens');
   }
   if (!original) {
-    const initialCache = await fs.readdir(path.join(root, 'cache/proxies'));
     assert(initialCache.some(name => name.startsWith('.vice-stream-')), 'playback must begin before the encoder finishes');
     assert(!initialCache.some(name => !name.startsWith('.')), 'first playback must not wait for the completed preview');
     const fullDuration = await cdp.evaluate(`document.querySelector('.viewer-timebadge').textContent`);
-    assert(fullDuration.includes('/ 8s'), `preview must show full clip duration: ${fullDuration}`);
+    assert(/\/ 8(?:\.0)?s/.test(fullDuration), `preview must show full clip duration: ${fullDuration}`);
     await until(async () => (await fs.readdir(path.join(root, 'cache/proxies'))).some(name => !name.startsWith('.')), 'preview cache never completed');
     await until(() => cdp.evaluate(`(()=>{const v=document.querySelector('.viewer-video');return v && Number.isFinite(v.duration) && v.duration > 7;})()`), 'completed preview did not expose its full seekable duration');
   }

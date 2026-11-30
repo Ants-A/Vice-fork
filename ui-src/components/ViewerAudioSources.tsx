@@ -1,13 +1,14 @@
-import {useEffect, useMemo, useRef, useState, type RefObject} from 'react';
+import {useEffect, useId, useMemo, useRef, useState, type RefObject} from 'react';
 import type {Clip} from '../lib/types';
 import {t} from '../lib/i18n';
 import {audioSync} from '../lib/audioSync';
+import {formatDuration} from '../lib/format';
 
 const EMPTY_LEVELS: Record<number, number> = {};
 
 /** Independent decoded streams follow the video clock; GainNode permits amplification above 100%. */
-export function ViewerAudioSources({clip, videoRef, active, volume, muted, onReadyChange, onAudioSettings, onNativeLevelChange}: {
-  clip: Clip | null; videoRef: RefObject<HTMLVideoElement | null>; active: boolean; volume: number; muted: boolean; onReadyChange: (ready: boolean) => void; onAudioSettings: () => void; onNativeLevelChange: (level: number) => void;
+export function ViewerAudioSources({clip, videoRef, active, currentTime, duration, onSeek, volume, muted, onReadyChange, onAudioSettings, onNativeLevelChange}: {
+  clip: Clip | null; videoRef: RefObject<HTMLVideoElement | null>; active: boolean; currentTime: number; duration: number; onSeek: (time: number) => void; volume: number; muted: boolean; onReadyChange: (ready: boolean) => void; onAudioSettings: () => void; onNativeLevelChange: (level: number) => void;
 }) {
   const trackData = JSON.stringify(clip?.audio_tracks ?? []);
   const tracks = useMemo(() => {
@@ -166,12 +167,12 @@ export function ViewerAudioSources({clip, videoRef, active, volume, muted, onRea
       <button type="button" className="btn btn-quiet btn-sm" onClick={onAudioSettings}>{t('viewer.openAudioSettings')}</button>
     </div> : null}
     {tracks.length === 0 ? <p>{t('viewer.noAudioTracks')}</p> : tracks.map(track => <SourceLevel key={track.index}
-      name={track.label} clip={clip} index={track.index} value={levels[track.index] ?? 100} disabled={tracks.length > 1 && status !== 'ready'}
+      name={track.label} clip={clip} index={track.index} currentTime={currentTime} duration={clip?.duration || duration} onSeek={onSeek} value={levels[track.index] ?? 100} disabled={tracks.length > 1 && status !== 'ready'}
       onChange={value => setLevelState(current => ({slug: clip?.slug, values: {...(current.slug === clip?.slug ? current.values : EMPTY_LEVELS), [track.index]: value}}))} />)}
   </section>;
 }
 
-function SourceLevel({name, clip, index, value, disabled, onChange}: {name: string; clip: Clip | null; index: number; value: number; disabled: boolean; onChange: (value: number) => void}) {
+function SourceLevel({name, clip, index, currentTime, duration, onSeek, value, disabled, onChange}: {name: string; clip: Clip | null; index: number; currentTime: number; duration: number; onSeek: (time: number) => void; value: number; disabled: boolean; onChange: (value: number) => void}) {
   const [peaks, setPeaks] = useState<number[]>([]);
   useEffect(() => {
     setPeaks([]);
@@ -187,7 +188,14 @@ function SourceLevel({name, clip, index, value, disabled, onChange}: {name: stri
       }).catch(() => {});
     return () => abort.abort();
   }, [clip?.slug, clip?.video_url, clip?.metadata_pending, index]);
-  const peakMax = Math.max(0, ...peaks);
+  const gradientId = useId();
+  const length = Number.isFinite(duration) && duration > 0 ? duration : 0;
+  const time = Number.isFinite(currentTime) ? Math.max(0, Math.min(length, currentTime)) : 0;
+  const progress = length ? time / length * 100 : 0;
+  const bars = useMemo(() => {
+    const peakMax = Math.max(0, ...peaks);
+    return peaks.map((peak, i) => <rect key={i} x={i + 0.16} y={50 - Math.max(2, Math.sqrt(peakMax ? peak / peakMax : 0) * 46)} width={0.68} height={Math.max(4, Math.sqrt(peakMax ? peak / peakMax : 0) * 92)} />);
+  }, [peaks]);
   const [draft, setDraft] = useState(String(value));
   const cancel = useRef(false);
   useEffect(() => { setDraft(String(value)); }, [value]);
@@ -200,13 +208,6 @@ function SourceLevel({name, clip, index, value, disabled, onChange}: {name: stri
   };
   return <div className="viewer-source">
     <span className="viewer-source-name">{name}</span>
-    <div className="viewer-source-wave">
-      {peaks.length ? <svg viewBox={`0 0 ${peaks.length} 100`} preserveAspectRatio="none" aria-hidden="true">
-        {peaks.map((peak, i) => <rect key={i} x={i + 0.16} y={50 - Math.max(2, Math.sqrt(peakMax ? peak / peakMax : 0) * 46)} width={0.68} height={Math.max(4, Math.sqrt(peakMax ? peak / peakMax : 0) * 92)} />)}
-      </svg> : <span className="viewer-source-wave-empty" aria-hidden="true" />}
-      <input type="range" disabled={disabled} min="0" max="400" step="1" value={value}
-        aria-label={t('viewer.audioVolume', {name})} onChange={event => onChange(Number(event.target.value))} />
-    </div>
     <label className="viewer-source-percent mono">
       <input type="text" inputMode="numeric" disabled={disabled} value={draft} aria-label={t('viewer.audioVolumePercent', {name})}
         onChange={event => setDraft(event.target.value)} onFocus={event => event.currentTarget.select()} onBlur={commit}
@@ -215,5 +216,18 @@ function SourceLevel({name, clip, index, value, disabled, onChange}: {name: stri
           if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); cancel.current = true; event.currentTarget.blur(); }
         }} />%
     </label>
+    <div className="viewer-source-wave" style={{['--wave-progress' as string]: `${progress}%`}}>
+      {peaks.length ? <svg viewBox={`0 0 ${peaks.length} 100`} preserveAspectRatio="none" aria-hidden="true">
+        <defs><linearGradient id={gradientId} x1="0" x2="1" y1="0" y2="0">
+          <stop offset={`${progress}%`} stopColor="#fff" />
+          <stop offset={`${progress}%`} stopColor="var(--color-text-secondary)" />
+        </linearGradient></defs>
+        <g fill={`url(#${gradientId})`}>{bars}</g>
+      </svg> : <span className="viewer-source-wave-empty" aria-hidden="true" />}
+      <span className="viewer-source-playhead" aria-hidden="true" />
+      <input type="range" min="0" max={length || 1} step="0.01" value={time} disabled={!length}
+        aria-label={t('viewer.waveformSeek', {name})} aria-valuetext={`${formatDuration(time)} / ${formatDuration(length)}`}
+        onChange={event => onSeek(Number(event.target.value))} />
+    </div>
   </div>;
 }

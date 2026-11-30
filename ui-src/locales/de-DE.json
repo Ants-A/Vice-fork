@@ -308,6 +308,7 @@
     "useColour": "{color} verwenden",
     "audioUnavailable": "Individual audio controls are unavailable. Playing the original audio.",
     "audioLoading": "Preparing audio controls…",
+    "waveformSeek": "Seek {name} waveform",
     "soundSources": "Sound sources",
     "noAudioTracks": "No audio tracks available",
     "audioDevice": "Device",
