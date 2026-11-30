@@ -1,6 +1,6 @@
 # Repository guidance
 
-- For each new feature, create a feature branch before implementation. Ask the user for permission before merging the completed branch into `main`.
+- For each new feature, create a feature branch before implementation. Ask the user for permission before merging the completed branch into `main`. After merging, delete the feature branch.
 - Run `./install.sh` after completing work to update the user’s installation.
 - Commit each completed workpiece. Inspect the working tree first and keep unrelated user changes out of commits.
 - Use subagents when available to delegate independent work or review, and coordinate their changes.
