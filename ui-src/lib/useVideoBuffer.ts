@@ -2,7 +2,7 @@ import {useEffect, useState, type RefObject} from 'react';
 import {bufferSnapshot, type BufferedRange} from './mediaBuffer';
 
 export function useVideoBuffer(
-  ref: RefObject<HTMLVideoElement | null>, present: boolean, source: string, fallbackDuration: number,
+  ref: RefObject<HTMLVideoElement | null>, present: boolean, source: string, fallbackDuration: number, generation = 0,
 ) {
   const [state, setState] = useState({...bufferSnapshot([], fallbackDuration, 0), waiting: false});
   useEffect(() => {
@@ -31,6 +31,6 @@ export function useVideoBuffer(
     events.forEach(([name, listener]) => video.addEventListener(name, listener));
     update();
     return () => events.forEach(([name, listener]) => video.removeEventListener(name, listener));
-  }, [ref, present, source, fallbackDuration]);
+  }, [ref, present, source, fallbackDuration, generation]);
   return state;
 }

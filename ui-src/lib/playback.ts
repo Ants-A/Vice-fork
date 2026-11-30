@@ -95,6 +95,7 @@ export function useVideoFailure(
   // are closed, so the element does not exist yet on their first render, and
   // subscribing only then meant the failure overlay could never appear.
   present: boolean,
+  generation = 0,
 ): boolean {
   const [failed, setFailed] = useState(false);
 
@@ -151,7 +152,7 @@ export function useVideoFailure(
       video.removeEventListener('loadeddata', onLoadedData);
       video.removeEventListener('loadstart', onLoadStart);
     };
-  }, [ref, present]);
+  }, [ref, present, generation]);
 
   return failed;
 }
