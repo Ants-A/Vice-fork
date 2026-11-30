@@ -11,6 +11,7 @@ import {api} from '../lib/api';
 import {copyToClipboard} from '../lib/clipboard';
 import {formatBytes, formatDuration, relativeTime} from '../lib/format';
 import {gameCaptureBlocked} from '../lib/gameCapture';
+import {microphoneTrackUpgrade} from '../lib/microphoneTracks';
 import {GsrSetup, needsGsrSetup} from '../components/GsrSetup';
 import {t, tNode} from '../lib/i18n';
 import {ClipCard} from '../components/ClipCard';
@@ -113,10 +114,14 @@ export function Home() {
     }
   };
 
-  const setMic = (enabled: boolean, strategy?: string) =>
-    toggle(
+  const setMic = (enabled: boolean, strategy?: string) => {
+    const recording = config?.recording;
+    const tracks = Array.isArray(recording?.audio_tracks) ? recording.audio_tracks.map(String) : [];
+    const backend = recording?.backend === 'auto' ? status.backend : String(recording?.backend ?? 'auto');
+    const upgrade = microphoneTrackUpgrade(enabled, captureMic, tracks, String(recording?.gsr_audio_source ?? 'default_output'), backend);
+    return toggle(
       'mic',
-      {recording: {capture_microphone: enabled, ...(strategy ? {wf_microphone_strategy: strategy} : {})}},
+      {recording: {capture_microphone: enabled, ...(strategy ? {wf_microphone_strategy: strategy} : {}), ...upgrade}},
       () =>
         notify({
           kind: 'info',
@@ -127,6 +132,7 @@ export function Home() {
         }),
       t('home.errMic'),
     );
+  };
 
   // Follow-the-pointer picks a monitor and Game Capture picks a window, so
   // Settings never lets both be on. The tile keeps the same rule.

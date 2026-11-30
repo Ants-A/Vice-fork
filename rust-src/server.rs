@@ -2063,7 +2063,6 @@ async fn api(State(s): State<Shared>, Path(path): Path<String>, req: Request<Bod
             let mut cfg: Config = serde_json::from_value(value).map_err(|e| bad(&e.to_string()))?;
             cfg.normalize();
             cfg.validate()?;
-            config::save(&cfg)?;
             let restart = cfg.sharing.enabled != previous.sharing.enabled
                 || cfg.sharing.port != previous.sharing.port
                 || cfg.sharing.public_port != previous.sharing.public_port;
@@ -2071,6 +2070,10 @@ async fn api(State(s): State<Shared>, Path(path): Path<String>, req: Request<Bod
             let changed = serde_json::to_value(&cfg.recording).ok()
                 != serde_json::to_value(&previous.recording).ok()
                 || cfg.output.directory != previous.output.directory;
+            if changed && rec.session_active() {
+                return Err(bad("Stop the active recording session before changing recording settings or the output folder."));
+            }
+            config::save(&cfg)?;
             let result = if changed {
                 rec.stop().await?;
                 *rec = Recorder::new(cfg.clone());

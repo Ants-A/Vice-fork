@@ -106,9 +106,10 @@ try {
   const fixtureArgs = audioSmoke ? ['-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=15', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-f', 'lavfi', '-i', 'sine=frequency=880:sample_rate=48000', '-t', '8', '-map', '0:v', '-map', '1:a', '-map', '2:a', '-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '1', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-metadata:s:a:0', 'title=Device', '-metadata:s:a:1', 'title=Microphone', '-movflags', '+faststart'] : supplied && process.env.VICE_SMOKE_REMOTE_SOURCE === '1'
     ? ['-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=15', '-t', '8', '-c:v', 'libx265', '-x265-params', 'pools=none:frame-threads=1:log-level=error', '-threads', '1', '-pix_fmt', 'yuv420p', '-movflags', '+faststart']
     : supplied ? ['-i', supplied, '-t', '8', '-map', '0:v:0', '-c', 'copy', '-movflags', '+faststart']
-    : ['-f', 'lavfi', '-i', `testsrc2=size=${original ? '1280x720:rate=60' : '320x180:rate=15'}`, '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', continuitySmoke ? '30' : '8', '-c:v', 'libx264', '-preset', 'ultrafast', ...(original && !continuitySmoke ? ['-b:v', '45M', '-minrate', '45M', '-maxrate', '45M', '-bufsize', '90M', '-x264-params', 'nal-hrd=cbr:force-cfr=1'] : []), '-threads', '1', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart'];
+    : ['-f', 'lavfi', '-i', `testsrc2=size=${original ? '1280x720:rate=60' : '320x180:rate=15'}`, '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', process.env.VICE_NATIVE_AUDIO_TEST === '1' ? '16' : continuitySmoke ? '30' : '8', '-c:v', 'libx264', '-preset', 'ultrafast', ...(original && !continuitySmoke ? ['-b:v', '45M', '-minrate', '45M', '-maxrate', '45M', '-bufsize', '90M', '-x264-params', 'nal-hrd=cbr:force-cfr=1'] : []), '-threads', '1', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart'];
   const fixture = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', ...fixtureArgs, '-y', path.join(root, 'clips/smoke.mp4')], {encoding: 'utf8'});
   assert.equal(fixture.status, 0, fixture.stderr);
+  if (process.env.VICE_SMOKE_AUDIO_RAPID === '1') await fs.copyFile(path.join(root, 'clips/smoke.mp4'), path.join(root, 'clips/second.mp4'));
   if (autoPreview && !supplied && !continuitySmoke && process.env.VICE_SMOKE_NO_PADDING !== '1') {
     const file = await fs.open(path.join(root, 'clips/smoke.mp4'), 'r+');
     await file.truncate(70 * 1024 * 1024);
@@ -138,7 +139,7 @@ esac
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   const realLibrary = process.env.VICE_SMOKE_REAL_LIBRARY;
-  const config = `[recording]\nbackend="gsr"\ngsr_source="native"\nbitrate_mode="fixed"\ncapture_audio=false\n[output]\ndirectory=${JSON.stringify(realLibrary || path.join(root, 'clips'))}\nimage_directory=${JSON.stringify(path.join(root, 'images'))}\nauto_playlist_by_game=false\ntag_clips_with_game=false\n[sharing]\nenabled=false\ncloudflare_tunnel=false\nport=${port}\n[discord]\nenabled=false\n[updates]\ncheck_on_start=false\n[hotkeys]\nclip=""\n[notifications]\nsound_volume=0.0\n${process.env.VICE_SMOKE_THUMBNAILS === '1' ? '[ui]\nthumbnail_quality="medium"\n' : ''}`;
+  const config = `[recording]\nbackend="gsr"\ngsr_source="native"\nbitrate_mode="fixed"\ncapture_audio=false\n${process.env.VICE_SMOKE_MIC_UPGRADE === '1' ? 'capture_microphone=false\naudio_tracks=[]\naudio_tracks_mix_first=false\n' : ''}[output]\ndirectory=${JSON.stringify(realLibrary || path.join(root, 'clips'))}\nimage_directory=${JSON.stringify(path.join(root, 'images'))}\nauto_playlist_by_game=false\ntag_clips_with_game=false\n[sharing]\nenabled=false\ncloudflare_tunnel=false\nport=${port}\n[discord]\nenabled=false\n[updates]\ncheck_on_start=false\n[hotkeys]\nclip=""\n[notifications]\nsound_volume=0.0\n${process.env.VICE_SMOKE_THUMBNAILS === '1' ? '[ui]\nthumbnail_quality="medium"\n' : ''}`;
   await fs.writeFile(path.join(root, 'config.toml'), config);
   if (process.env.VICE_SMOKE_LIVE_TAGS === '1') {
     await fs.mkdir(path.join(root,'data'), {recursive:true});
@@ -155,7 +156,35 @@ esac
     if (daemon.exitCode !== null) throw new Error(`daemon exited ${daemon.exitCode}: ${daemonLog}`);
     const response = await fetch(`${base}/api/status`); return response.ok && (await response.json()).ready;
   }, 'isolated daemon did not become ready', realLibrary ? 120000 : 30000);
-  if (realLibrary) {
+  if (process.env.VICE_SMOKE_ACTIVE_SESSION_SETTINGS === '1') {
+    const socket = net.createConnection(path.join(root, 'run/vice.sock'));
+    await once(socket, 'connect');
+    socket.write('session\n');
+    const [reply] = await once(socket, 'data');
+    assert.equal(String(reply).trim(), 'OK', 'synthetic session failed to start');
+    socket.end();
+    await until(async () => (await (await fetch(`${base}/api/status`)).json()).session_active, 'session did not start');
+    const before = await (await fetch(`${base}/api/config`)).json();
+    const diskBefore = await fs.readFile(path.join(root, 'config.toml'), 'utf8');
+    const response = await fetch(`${base}/api/config`, {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({recording:{capture_microphone:!before.recording.capture_microphone}})});
+    assert.equal(response.status, 400, 'recorder changes should be rejected while a session is active');
+    assert((await response.text()).includes('active recording session'), 'rejection should explain why settings could not be saved');
+    assert.equal(await fs.readFile(path.join(root, 'config.toml'), 'utf8'), diskBefore, 'rejected settings must not reach disk');
+    const after = await (await fetch(`${base}/api/config`)).json();
+    assert.equal(after.recording.capture_microphone, before.recording.capture_microphone, 'rejected recording settings must not persist');
+    assert((await (await fetch(`${base}/api/status`)).json()).session_active, 'saving settings stopped the active session');
+    const unrelated = await fetch(`${base}/api/config`, {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({ui:{theme:before.ui.theme === 'dark' ? 'light' : 'dark'}})});
+    assert(unrelated.ok, 'unrelated settings should remain editable during a session');
+    assert((await (await fetch(`${base}/api/status`)).json()).session_active, 'unrelated settings stopped the active session');
+    // The fake recorder does not write a media file, so ending its session reports
+    // an expected verification error while still releasing the active session.
+    const stop = net.createConnection(path.join(root, 'run/vice.sock'));
+    await once(stop, 'connect'); stop.write('session\n'); await once(stop, 'data'); stop.end();
+    await until(async () => !(await (await fetch(`${base}/api/status`)).json()).session_active, 'session did not end');
+    const retry = await fetch(`${base}/api/config`, {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({recording:{capture_microphone:!before.recording.capture_microphone}})});
+    assert(retry.ok, 'recording settings should save once the session ends');
+    console.log(JSON.stringify({ok:true, sessionSettings:true}));
+  } else   if (realLibrary) {
     assert(process.env.VICE_NATIVE_TARGET, 'real library test requires VICE_NATIVE_TARGET');
     const clips = (await (await fetch(`${base}/api/clips`)).json()).clips;
     assert(clips.some(clip => clip.name.replace(/\.[^.]+$/, '') === process.env.VICE_NATIVE_TARGET), 'target clip missing from isolated index');
@@ -174,8 +203,8 @@ esac
     assert((await fetch(`${base}/api/library/rescan`, {method:'POST'})).ok);
     assert((await fetch(`${base}/api/trigger`, {method:'POST'})).ok);
     await until(async () => (await (await fetch(`${base}/api/clips`)).json()).clips.some(c=>c.name === 'Vice_Clip_1.mp4' && c.duration > 7), 'new clip not published', 60000);
-    const native = spawnSync('/usr/bin/python3', [path.join(repo, 'tools/ci/native-library-smoke.py'), base], {
-      encoding: 'utf8', timeout: process.env.VICE_NATIVE_TRIM === '1' ? 70000 : process.env.VICE_NATIVE_WAIT === '1' ? 90000 : 45000, env: {...process.env, GDK_BACKEND:'x11', VICE_NATIVE_FIXTURE:path.join(root, 'clips/smoke.mp4'), XDG_DATA_HOME:path.join(root, 'native-data'), XDG_CACHE_HOME:path.join(root, 'native-cache'), PULSE_SERVER:'unix:/nonexistent/vice-test-muted'},
+    const native = spawnSync('/usr/bin/python3', [path.join(repo, process.env.VICE_NATIVE_AUDIO_TEST === '1' ? 'tools/ci/native-audio-smoke.py' : 'tools/ci/native-library-smoke.py'), base], {
+      encoding: 'utf8', timeout: process.env.VICE_NATIVE_TRIM === '1' ? 70000 : process.env.VICE_NATIVE_WAIT === '1' ? 90000 : 45000, env: {...process.env, GDK_BACKEND:'x11', VICE_NATIVE_FIXTURE:path.join(root, 'clips/smoke.mp4'), XDG_DATA_HOME:path.join(root, 'native-data'), XDG_CACHE_HOME:path.join(root, 'native-cache'), PULSE_SERVER:process.env.VICE_NATIVE_AUDIO_TEST === '1' ? process.env.PULSE_SERVER : 'unix:/nonexistent/vice-test-muted'},
     });
     assert.equal(native.status, 0, `native WebKit test failed: ${native.stdout}\n${native.stderr}`);
     console.log(JSON.stringify({ok:true, nativePlayback:JSON.parse(native.stdout.trim())}, null, 2));
@@ -227,14 +256,14 @@ esac
   if (process.env.VICE_SMOKE_SESSION_DELAY === '1') fetchPatterns.push({urlPattern: `${base}/api/clips/*/playback-session`, requestStage: 'Request'});
   if (process.env.VICE_SMOKE_NO_SESSION === '1') fetchPatterns.push({urlPattern: `${base}/api/clips/*/playback-session`, requestStage: 'Request'});
   if (process.env.VICE_SMOKE_MEDIA_DELAY === '1') fetchPatterns.push({urlPattern: `${base}/v/*`, requestStage: 'Request'});
-  if (process.env.VICE_SMOKE_AUDIO_DELAY === '1' || process.env.VICE_SMOKE_AUDIO_FAILURE === '1') fetchPatterns.push({urlPattern: `${base}/api/clips/*/audio/*`, requestStage: 'Request'});
+  if (process.env.VICE_SMOKE_AUDIO_DELAY === '1' || process.env.VICE_SMOKE_AUDIO_FAILURE === '1' || process.env.VICE_SMOKE_AUDIO_RAPID === '1') fetchPatterns.push({urlPattern: `${base}/api/clips/*/audio/*`, requestStage: 'Request'});
   await cdp.send('Fetch.enable', {patterns: fetchPatterns});
   cdp.on('Fetch.requestPaused', ({requestId, request}) => {
     if (process.env.VICE_SMOKE_AUDIO_FAILURE === '1' && /\/audio\/\d/.test(request.url)) {
       void cdp.send('Fetch.failRequest', {requestId, errorReason:'Failed'}).catch(() => {});
       return;
     }
-    if (process.env.VICE_SMOKE_AUDIO_DELAY === '1' && /\/audio\/\d/.test(request.url)) {
+    if ((process.env.VICE_SMOKE_AUDIO_DELAY === '1' || process.env.VICE_SMOKE_AUDIO_RAPID === '1') && /\/audio\/\d/.test(request.url)) {
       void delay(4000).then(() => cdp.send('Fetch.continueRequest', {requestId})).catch(() => {});
       return;
     }
@@ -268,6 +297,40 @@ esac
   await cdp.send('Page.bringToFront');
   await cdp.send('Page.navigate', {url: base});
   await until(() => cdp.evaluate(`Boolean(document.querySelector('.clip-card .clip-duration')?.textContent && !document.querySelector('.tutorial'))`), 'clip card and duration did not render');
+  if (process.env.VICE_SMOKE_MIC_UPGRADE === '1') {
+    const recording = async () => (await (await fetch(`${base}/api/config`)).json()).recording;
+    await cdp.evaluate(`Array.from(document.querySelectorAll('.nav-item')).find(b=>b.querySelector('span')?.textContent==='Home').click()`);
+    await until(() => cdp.evaluate(`Boolean(Array.from(document.querySelectorAll('.tile')).find(b=>b.querySelector('b')?.textContent==='Microphone'))`), 'microphone tile missing');
+    const mic = `Array.from(document.querySelectorAll('.tile')).find(b=>b.querySelector('b')?.textContent==='Microphone')`;
+    await cdp.evaluate(`${mic}.click()`);
+    await until(async () => (await recording()).capture_microphone === true, 'Home mic enable did not persist');
+    let current = await recording();
+    assert.deepEqual(current.audio_tracks, ['default_output']);
+    assert.equal(current.audio_tracks_mix_first, true);
+    assert.equal(current.capture_audio, false, 'desktop capture preference changed');
+    await until(() => cdp.evaluate(`${mic}.getAttribute('aria-pressed')==='true'`), 'Home mic did not turn on');
+    await cdp.evaluate(`${mic}.click()`);
+    await until(async () => (await recording()).capture_microphone === false, 'Home mic disable did not persist');
+    current = await recording();
+    assert.deepEqual(current.audio_tracks, ['default_output']);
+    const custom = await fetch(`${base}/api/config`, {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({recording:{audio_tracks:['app:Example'],audio_tracks_mix_first:false}})});
+    assert(custom.ok, 'custom track setup failed');
+    await cdp.send('Page.reload');
+    await until(() => cdp.evaluate(`Boolean(Array.from(document.querySelectorAll('.nav-item')).find(b=>b.querySelector('span')?.textContent==='Settings'))`), 'navigation did not reload');
+    await cdp.evaluate(`Array.from(document.querySelectorAll('.nav-item')).find(b=>b.querySelector('span')?.textContent==='Settings').click()`);
+    const setting = `document.querySelector('[role=switch][aria-label="Capture microphone"]')`;
+    await until(() => cdp.evaluate(`Boolean(${setting})`), 'Settings microphone switch missing');
+    await cdp.evaluate(`${setting}.click()`);
+    await until(async () => (await recording()).capture_microphone === true, 'Settings mic enable did not persist');
+    current = await recording();
+    assert.deepEqual(current.audio_tracks, ['app:Example']);
+    assert.equal(current.audio_tracks_mix_first, false);
+    await until(() => cdp.evaluate(`${setting}.getAttribute('aria-checked')==='true'`), 'Settings mic did not turn on');
+    await cdp.evaluate(`${setting}.click()`);
+    await until(async () => (await recording()).capture_microphone === false, 'Settings mic disable did not persist');
+    assert.deepEqual((await recording()).audio_tracks, ['app:Example']);
+    throw new Error('MIC_UPGRADE_SMOKE_PASSED');
+  }
   if (forceWebm) assert.equal(await cdp.evaluate(`document.createElement('video').canPlayType('video/mp4; codecs="avc1.640028"')`), '');
   assert.notEqual(await cdp.evaluate(`document.createElement('video').canPlayType('video/webm; codecs="vp8, opus"')`), '');
   if (original && process.env.VICE_SMOKE_NO_THROTTLE !== '1') {
@@ -319,6 +382,25 @@ esac
   if (!original) await until(() => cdp.evaluate(`window.__viceSmoke.bufferObserved`), 'buffered timeline never became visible');
   assert.equal(await cdp.evaluate(`document.querySelectorAll('.video-buffering').length`), 0, 'buffering overlay must be absent');
   await until(() => cdp.evaluate(`(()=>{const v=document.querySelector('.viewer-video');return Boolean(v&&${original ? "!v.currentSrc.includes('proxy=')" : "v.currentSrc.includes('proxy=" + previewQuery + "')"}&&v.videoWidth>0&&v.currentTime>0&&!v.paused&&!v.error);})()`), 'WebM fallback never reached active video playback', 60000);
+  if (process.env.VICE_SMOKE_AUDIO_RAPID === '1') {
+    await until(() => cdp.evaluate(`document.querySelector('.viewer-source input[type=range]') && !document.querySelector('.viewer-source input[type=range]').disabled`), 'single source control missing');
+    await cdp.evaluate(`document.querySelector('.player-volume button').click()`);
+    await cdp.evaluate(`{const slider=document.querySelector('.viewer-source input[type=range]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'400');slider.dispatchEvent(new Event('input',{bubbles:true}));}`);
+    await until(() => cdp.evaluate(`window.__viceSmoke.audio.length===1`), 'boost extraction did not start');
+    await cdp.evaluate(`{const slider=document.querySelector('.viewer-source input[type=range]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'99');slider.dispatchEvent(new Event('input',{bubbles:true}));}`);
+    await until(() => cdp.evaluate(`!document.querySelector('.viewer-video').muted && Math.abs(document.querySelector('.viewer-video').volume-0.99)<0.001`), 'rapid return did not restore native audio');
+    await delay(4500);
+    assert(await cdp.evaluate(`!document.querySelector('.viewer-video').muted && !document.querySelector('.viewer-video').paused && window.__viceSmoke.audio[0].paused`), 'late extraction interrupted native audio or leaked playback');
+    await cdp.evaluate(`{const slider=document.querySelector('.viewer-source input[type=range]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'0');slider.dispatchEvent(new Event('input',{bubbles:true}));}`);
+    await until(() => cdp.evaluate(`document.querySelector('.viewer-video').volume===0`), 'first clip did not reach zero volume');
+    const oldSource = await cdp.evaluate(`document.querySelector('.viewer-video').getAttribute('src')`);
+    await cdp.evaluate(`document.querySelector('button[aria-label="Next clip"]').click()`);
+    await until(() => cdp.evaluate(`document.querySelector('.viewer-video').getAttribute('src')!==${JSON.stringify(oldSource)} && document.querySelector('.viewer-source input[type=range]')?.value==='100'`), 'next clip did not reset the source level');
+    await until(() => cdp.evaluate(`document.querySelector('.viewer-video').volume===1`), 'previous clip volume leaked into the next clip');
+    await cdp.evaluate(`document.querySelector('button[aria-label="Previous clip"]').click()`);
+    await until(() => cdp.evaluate(`new URL(document.querySelector('.viewer-video').getAttribute('src'),location.href).pathname===new URL(${JSON.stringify(oldSource)},location.href).pathname && document.querySelector('.viewer-source input[type=range]')?.value==='100'`), 'returning to the first clip restored a stale source level');
+    throw new Error('AUDIO_RAPID_SMOKE_PASSED');
+  }
   if (process.env.VICE_SMOKE_AUDIO_FAILURE === '1') {
     await until(() => cdp.evaluate(`document.querySelector('.viewer-source input[type=range]') && !document.querySelector('.viewer-source input[type=range]').disabled`), 'single source control missing');
     await cdp.evaluate(`{const slider=document.querySelector('.viewer-source input[type=range]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(slider,'400');slider.dispatchEvent(new Event('input',{bubbles:true}));}`);
@@ -966,8 +1048,10 @@ esac
   }
   }
 } catch (error) {
-  if (error.message === 'AUDIO_GUIDE_SMOKE_PASSED' || error.message === 'AUDIO_CONTINUITY_SMOKE_PASSED' || error.message === 'AUDIO_DELAY_SMOKE_PASSED' || error.message === 'AUDIO_FAILURE_SMOKE_PASSED') {
-    console.log(error.message === 'AUDIO_GUIDE_SMOKE_PASSED' ? 'Single-track guidance opens Audio settings.' : error.message === 'AUDIO_DELAY_SMOKE_PASSED' ? 'Delayed audio sources recover successfully.' : error.message === 'AUDIO_FAILURE_SMOKE_PASSED' ? 'Failed audio boost can return to native playback.' : 'Single audio source played continuously.');
+  if (error.message === 'MIC_UPGRADE_SMOKE_PASSED') {
+    console.log('Microphone toggle upgraded legacy capture and preserved custom tracks.');
+  } else if (error.message === 'AUDIO_GUIDE_SMOKE_PASSED' || error.message === 'AUDIO_CONTINUITY_SMOKE_PASSED' || error.message === 'AUDIO_DELAY_SMOKE_PASSED' || error.message === 'AUDIO_FAILURE_SMOKE_PASSED' || error.message === 'AUDIO_RAPID_SMOKE_PASSED') {
+    console.log(error.message === 'AUDIO_GUIDE_SMOKE_PASSED' ? 'Single-track guidance opens Audio settings.' : error.message === 'AUDIO_DELAY_SMOKE_PASSED' ? 'Delayed audio sources recover successfully.' : error.message === 'AUDIO_FAILURE_SMOKE_PASSED' ? 'Failed audio boost can return to native playback.' : error.message === 'AUDIO_RAPID_SMOKE_PASSED' ? 'Rapid audio transitions retain native playback.' : 'Single audio source played continuously.');
   } else {
   console.error(error);
   if (cdp) { try { console.error('Page state:', await cdp.evaluate(`({url:location.href,visibility:document.visibilityState,seekEvents:window.__viceSmoke?.seekEvents,thumbnail:document.querySelector('.clip-card')?.getBoundingClientRect().toJSON(),body:document.body.innerText.slice(0,3000),videos:Array.from(document.querySelectorAll('video')).map(v=>({src:v.currentSrc,width:v.videoWidth,duration:v.duration,currentTime:v.currentTime,paused:v.paused,seeking:v.seeking,readyState:v.readyState,error:v.error&&{code:v.error.code,message:v.error.message}}))})`)); } catch {} }

@@ -3,6 +3,8 @@ import type {Clip} from '../lib/types';
 import {t} from '../lib/i18n';
 import {audioSync} from '../lib/audioSync';
 
+const EMPTY_LEVELS: Record<number, number> = {};
+
 /** Independent decoded streams follow the video clock; GainNode permits amplification above 100%. */
 export function ViewerAudioSources({clip, videoRef, active, volume, muted, onReadyChange, onAudioSettings, onNativeLevelChange}: {
   clip: Clip | null; videoRef: RefObject<HTMLVideoElement | null>; active: boolean; volume: number; muted: boolean; onReadyChange: (ready: boolean) => void; onAudioSettings: () => void; onNativeLevelChange: (level: number) => void;
@@ -15,11 +17,12 @@ export function ViewerAudioSources({clip, videoRef, active, volume, muted, onRea
     return sources.map((track, i) => ({...track, label: track.title && !/^(soundhandler|audiohandler)$/i.test(track.title.trim()) ? track.title : (i === 0 ? t('viewer.audioDevice') : i === 1 ? t('viewer.audioMicrophone') : t('viewer.audioNumber', {number: i + 1}))}));
   }, [trackData]);
   const [status, setStatus] = useState<'loading' | 'ready' | 'failed' | 'stalled'>('loading');
-  const [levels, setLevels] = useState<Record<number, number>>({});
+  const [levelState, setLevelState] = useState<{slug: string | undefined; values: Record<number, number>}>({slug: clip?.slug, values: {}});
+  const levels = levelState.slug === clip?.slug ? levelState.values : EMPTY_LEVELS;
+  useEffect(() => { setLevelState(current => current.slug === clip?.slug ? current : {slug: clip?.slug, values: {}}); }, [clip?.slug]);
   const [nodes, setNodes] = useState<Array<{audio: HTMLAudioElement; gain: GainNode; index: number}>>([]);
   const singleLevel = tracks.length === 1 ? levels[tracks[0].index] ?? 100 : 100;
   const nativeSingle = tracks.length === 1 && singleLevel <= 100;
-  useEffect(() => { setLevels({}); }, [clip?.slug]);
   useEffect(() => { onNativeLevelChange(nativeSingle ? singleLevel / 100 : 1); }, [nativeSingle, singleLevel, onNativeLevelChange]);
   useEffect(() => {
     const video = videoRef.current;
@@ -164,7 +167,7 @@ export function ViewerAudioSources({clip, videoRef, active, volume, muted, onRea
     </div> : null}
     {tracks.length === 0 ? <p>{t('viewer.noAudioTracks')}</p> : tracks.map(track => <SourceLevel key={track.index}
       name={track.label} value={levels[track.index] ?? 100} disabled={tracks.length > 1 && status !== 'ready'}
-      onChange={value => setLevels(current => ({...current, [track.index]: value}))} />)}
+      onChange={value => setLevelState(current => ({slug: clip?.slug, values: {...(current.slug === clip?.slug ? current.values : EMPTY_LEVELS), [track.index]: value}}))} />)}
   </section>;
 }
 

@@ -3,6 +3,7 @@ import {useCallback, useEffect, useMemo, useRef, useState, type CSSProperties} f
 import {api} from '../lib/api';
 import type {KeyOverlayState} from '../lib/types';
 import {formatLengthLong} from '../lib/format';
+import {microphoneTrackUpgrade} from '../lib/microphoneTracks';
 import {availableLocales, currentLocale, setLocale, t, tNode} from '../lib/i18n';
 import {LOCALE_LABELS, type LocaleName} from '../locales';
 import {
@@ -256,8 +257,10 @@ export function Settings() {
         }
         return JSON.stringify(merged);
       });
+      return true;
     } catch (err) {
       fail(failure, err);
+      return false;
     }
   };
 
@@ -268,9 +271,10 @@ export function Settings() {
     (draft.backend === 'wf-recorder' || status.backend === 'wf-recorder');
 
   const setMic = async (enabled: boolean, strategy?: string) => {
-    update({captureMic: enabled, ...(strategy ? {wfMicStrategy: strategy} : {})});
-    await persistNow(
-      {recording: {capture_microphone: enabled, ...(strategy ? {wf_microphone_strategy: strategy} : {})}},
+    const backend = draft.backend === 'auto' ? status.backend : draft.backend;
+    const upgrade = microphoneTrackUpgrade(enabled, draft.captureMic, draft.audioTracks, draft.desktopSource, backend);
+    const saved = await persistNow(
+      {recording: {capture_microphone: enabled, ...(strategy ? {wf_microphone_strategy: strategy} : {}), ...upgrade}},
       () =>
         say(
           enabled ? t('settings.micOn') : t('settings.micOff'),
@@ -278,6 +282,9 @@ export function Settings() {
         ),
       t('settings.errMic'),
     );
+    if (saved) {
+      update({captureMic: enabled, ...(strategy ? {wfMicStrategy: strategy} : {}), ...(upgrade ? {audioTracks: upgrade.audio_tracks, mixFirstTrack: upgrade.audio_tracks_mix_first} : {})});
+    }
   };
 
   const save = async () => {

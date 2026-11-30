@@ -496,6 +496,7 @@ fn mic_source(rc: &RecordingConfig) -> String {
     }
 }
 fn source_layout(rc: &RecordingConfig) -> (Vec<String>, bool) {
+    let mic = mic_source(rc);
     let mut tracks: Vec<String> = rc
         .audio_tracks
         .iter()
@@ -503,16 +504,20 @@ fn source_layout(rc: &RecordingConfig) -> (Vec<String>, bool) {
             let parts: Vec<_> = track
                 .split('|')
                 .map(str::trim)
-                .filter(|s| !s.is_empty() && (rc.capture_audio || source_kind(s) == "input"))
+                .filter(|s| {
+                    !s.is_empty()
+                        && (rc.capture_audio || source_kind(s) == "input")
+                        && (rc.capture_microphone || *s != mic)
+                })
                 .collect();
             (!parts.is_empty()).then(|| parts.join("|"))
         })
         .collect();
-    if !rc.audio_tracks.is_empty() && rc.capture_microphone {
-        let mic = mic_source(rc);
-        if !tracks.iter().any(|t| t.split('|').any(|p| p == mic)) {
-            tracks.push(mic);
-        }
+    if !rc.audio_tracks.is_empty()
+        && rc.capture_microphone
+        && !tracks.iter().any(|t| t.split('|').any(|p| p == mic))
+    {
+        tracks.push(mic);
     }
     let mut mixed = false;
     if rc.audio_tracks_mix_first && tracks.len() > 1 {
@@ -544,7 +549,7 @@ fn save_audio_pass(rc: &RecordingConfig) -> bool {
 }
 pub fn gsr_audio_args(rc: &RecordingConfig, split_for_volume: bool) -> Vec<String> {
     let (tracks, _) = source_layout(rc);
-    if !tracks.is_empty() {
+    if !rc.audio_tracks.is_empty() {
         return tracks.into_iter().flat_map(|t| ["-a".into(), t]).collect();
     }
     let desktop = if rc.gsr_audio_source.trim().is_empty() {
@@ -558,7 +563,13 @@ pub fn gsr_audio_args(rc: &RecordingConfig, split_for_volume: bool) -> Vec<Strin
     }
     let mut sources = vec![];
     if rc.capture_audio {
-        sources.extend(desktop.split('|').map(str::to_owned));
+        sources.extend(
+            desktop
+                .split('|')
+                .map(str::trim)
+                .filter(|part| !part.is_empty() && (rc.capture_microphone || *part != mic))
+                .map(str::to_owned),
+        );
     }
     if rc.capture_microphone && !sources.contains(&mic) {
         sources.push(mic);
@@ -1945,9 +1956,9 @@ async fn segment_command(
 ) -> Result<Vec<String>> {
     let rc = &cfg.recording;
     if backend == "ffmpeg" && !rc.audio_tracks.is_empty() {
-        let mic = mic_source(rc);
-        let supported = rc.audio_tracks == ["default_output"]
-            || (rc.capture_microphone && rc.audio_tracks.len() == 2 && rc.audio_tracks[0] == "default_output" && rc.audio_tracks[1] == mic);
+        let mut default_layout = rc.clone();
+        default_layout.audio_tracks = vec!["default_output".into()];
+        let supported = source_layout(rc) == source_layout(&default_layout);
         if !supported {
             bail!("FFmpeg capture supports only the default device and microphone audio tracks; use GPU Screen Recorder for custom audio tracks");
         }
@@ -2948,6 +2959,88 @@ while :; do sleep 0.1 & wait $!; done
         assert!(cmd.iter().any(|s| s == "handler_name=Mix"));
         cfg.recording.audio_tracks = vec!["app:Discord".into()];
         assert!(segment_command(&cfg, None, "ffmpeg", Path::new("/tmp/vice-audio-test.mp4")).await.is_err());
+    }
+    #[test]
+    fn microphone_off_removes_only_selected_input_from_all_tracks() {
+        let mut rc = RecordingConfig {
+            capture_microphone: false,
+            microphone_source: "device:selected".into(),
+            audio_tracks: vec![
+                "default_output|device:selected|device:other".into(),
+                "device:selected".into(),
+                "device:other".into(),
+            ],
+            ..Default::default()
+        };
+        let (tracks, _) = source_layout(&rc);
+        assert_eq!(
+            tracks,
+            vec![
+                "default_output|device:other",
+                "default_output|device:other",
+                "device:other"
+            ]
+        );
+        assert!(
+            gsr_audio_args(&rc, true)
+                .iter()
+                .all(|arg| !arg.contains("device:selected"))
+        );
+        rc.audio_tracks = vec!["device:selected".into()];
+        assert!(gsr_audio_args(&rc, true).is_empty());
+        rc.audio_tracks.clear();
+        rc.gsr_audio_source = "default_output|device:selected|device:other".into();
+        assert_eq!(
+            gsr_audio_args(&rc, true),
+            strings(&["-a", "default_output|device:other"])
+        );
+    }
+    #[tokio::test]
+    async fn ffmpeg_accepts_disabled_selected_mic_without_recording_it() {
+        let mut cfg = Config::default();
+        cfg.recording.encoder = "libx264".into();
+        cfg.recording.audio_tracks = vec!["default_output".into(), "default_input".into()];
+        cfg.recording.capture_microphone = false;
+        let cmd = segment_command(&cfg, None, "ffmpeg", Path::new("/tmp/vice-audio-test.mp4"))
+            .await
+            .unwrap();
+        assert!(cmd.iter().any(|arg| arg == "handler_name=Device"));
+        assert!(!cmd.iter().any(|arg| arg == "handler_name=Microphone"));
+        cfg.recording.audio_tracks = vec!["default_output|default_input".into()];
+        assert!(
+            segment_command(&cfg, None, "ffmpeg", Path::new("/tmp/vice-audio-test.mp4"))
+                .await
+                .is_ok()
+        );
+        cfg.recording.audio_tracks = vec!["device:other".into()];
+        assert!(
+            segment_command(&cfg, None, "ffmpeg", Path::new("/tmp/vice-audio-test.mp4"))
+                .await
+                .is_err()
+        );
+    }
+    #[test]
+    fn upgraded_separate_layout_follows_desktop_toggle() {
+        let mut rc = RecordingConfig {
+            audio_tracks: vec!["default_output".into()],
+            audio_tracks_mix_first: true,
+            capture_audio: false,
+            capture_microphone: true,
+            ..Default::default()
+        };
+        assert_eq!(source_layout(&rc), (vec!["default_input".into()], false));
+        rc.capture_audio = true;
+        assert_eq!(
+            source_layout(&rc),
+            (
+                vec![
+                    "default_output|default_input".into(),
+                    "default_output".into(),
+                    "default_input".into()
+                ],
+                true
+            )
+        );
     }
     #[test]
     fn microphone_only_keeps_a_separate_source() {
