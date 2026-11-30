@@ -4,8 +4,8 @@ import {t} from '../lib/i18n';
 import {audioSync} from '../lib/audioSync';
 
 /** Independent decoded streams follow the video clock; GainNode permits amplification above 100%. */
-export function ViewerAudioSources({clip, videoRef, active, volume, muted, onReadyChange, onAudioSettings, nativeDisabled, onNativeFailure, videoGeneration}: {
-  clip: Clip | null; videoRef: RefObject<HTMLVideoElement | null>; active: boolean; volume: number; muted: boolean; onReadyChange: (ready: boolean) => void; onAudioSettings: () => void; nativeDisabled: boolean; onNativeFailure: (slug: string) => void; videoGeneration: number;
+export function ViewerAudioSources({clip, videoRef, active, volume, muted, onReadyChange, onAudioSettings, onNativeLevelChange}: {
+  clip: Clip | null; videoRef: RefObject<HTMLVideoElement | null>; active: boolean; volume: number; muted: boolean; onReadyChange: (ready: boolean) => void; onAudioSettings: () => void; onNativeLevelChange: (level: number) => void;
 }) {
   const trackData = JSON.stringify(clip?.audio_tracks ?? []);
   const tracks = useMemo(() => {
@@ -14,35 +14,20 @@ export function ViewerAudioSources({clip, videoRef, active, volume, muted, onRea
     const sources = all.length > 2 && /^mix$/i.test(all[0].title.trim()) ? all.slice(1) : all;
     return sources.map((track, i) => ({...track, label: track.title && !/^(soundhandler|audiohandler)$/i.test(track.title.trim()) ? track.title : (i === 0 ? t('viewer.audioDevice') : i === 1 ? t('viewer.audioMicrophone') : t('viewer.audioNumber', {number: i + 1}))}));
   }, [trackData]);
-  const nativeSingle = tracks.length === 1 && !nativeDisabled;
-  const nativeGraph = useRef<{video: HTMLVideoElement; context: AudioContext; gain: GainNode} | null>(null);
-  const currentSlug = useRef(clip?.slug);
-  currentSlug.current = clip?.slug;
-  useEffect(() => () => { if (nativeGraph.current) void nativeGraph.current.context.close(); }, []);
   const [status, setStatus] = useState<'loading' | 'ready' | 'failed' | 'stalled'>('loading');
   const [levels, setLevels] = useState<Record<number, number>>({});
   const [nodes, setNodes] = useState<Array<{audio: HTMLAudioElement; gain: GainNode; index: number}>>([]);
+  const singleLevel = tracks.length === 1 ? levels[tracks[0].index] ?? 100 : 100;
+  const nativeSingle = tracks.length === 1 && singleLevel <= 100;
   useEffect(() => { setLevels({}); }, [clip?.slug]);
+  useEffect(() => { onNativeLevelChange(nativeSingle ? singleLevel / 100 : 1); }, [nativeSingle, singleLevel, onNativeLevelChange]);
   useEffect(() => {
     const video = videoRef.current;
-    if (!active || !video || !clip || !tracks.length) {
-      if (nativeGraph.current) nativeGraph.current.gain.gain.value = 1;
-      setNodes([]);
-      return;
-    }
-    if (nativeGraph.current && nativeGraph.current.video !== video) {
-      const old = nativeGraph.current;
-      nativeGraph.current = null;
-      void old.context.close();
-    }
+    if (!active || !video || !clip || !tracks.length) { setNodes([]); return; }
     if (nativeSingle) {
       setNodes([]);
       onReadyChange(false);
       setStatus('ready');
-      return;
-    }
-    if (nativeGraph.current?.video === video) {
-      onNativeFailure(clip.slug);
       return;
     }
     onReadyChange(false);
@@ -166,49 +151,7 @@ export function ViewerAudioSources({clip, videoRef, active, volume, muted, onRea
       entries.forEach(({audio}) => { audio.removeEventListener('canplay', sourceCanPlay); audio.removeEventListener('seeked', sourceCanPlay); audio.removeEventListener('waiting', sourceWaiting); audio.removeEventListener('error', fail); audio.pause(); audio.removeAttribute('src'); audio.load(); });
       void context.close();
     };
-  }, [active, clip?.slug, clip?.video_url, tracks, videoRef, onReadyChange, nativeSingle, onNativeFailure, videoGeneration]);
-  useEffect(() => {
-    const video = videoRef.current;
-    if (!nativeSingle || !active || !clip || !video || !tracks[0]) return;
-    const level = levels[tracks[0].index] ?? 100;
-    let graph = nativeGraph.current;
-    if (graph && graph.video !== video) {
-      void graph.context.close();
-      nativeGraph.current = graph = null;
-    }
-    if (!graph && level !== 100) {
-      let context: AudioContext | null = null;
-      try {
-        context = new AudioContext();
-        const gain = context.createGain();
-        context.createMediaElementSource(video).connect(gain).connect(context.destination);
-        graph = {video, context, gain};
-        nativeGraph.current = graph;
-        const started = context;
-        const failNative = () => {
-          if (nativeGraph.current?.context !== started) return;
-          nativeGraph.current = null;
-          void started.close();
-          if (currentSlug.current) onNativeFailure(currentSlug.current);
-        };
-        let running = context.state === 'running';
-        context.addEventListener('statechange', () => {
-          if (nativeGraph.current?.context !== started) return;
-          if (started.state === 'running') running = true;
-          else if (running && started.state !== 'closed') failNative();
-        });
-        void context.resume().catch(failNative);
-        window.setTimeout(() => {
-          if (started.state !== 'running') failNative();
-        }, 2000);
-      } catch {
-        if (context) void context.close();
-        onNativeFailure(clip.slug);
-        return;
-      }
-    }
-    if (graph) graph.gain.gain.value = level / 100;
-  }, [nativeSingle, active, clip?.slug, levels, tracks, videoRef, onNativeFailure, videoGeneration]);
+  }, [active, clip?.slug, clip?.video_url, tracks, videoRef, onReadyChange, nativeSingle]);
   useEffect(() => {
     nodes.forEach(({gain, index}) => { gain.gain.value = (muted ? 0 : volume) * (levels[index] ?? 100) / 100; });
   }, [nodes, levels, volume, muted]);
@@ -220,7 +163,7 @@ export function ViewerAudioSources({clip, videoRef, active, volume, muted, onRea
       <button type="button" className="btn btn-quiet btn-sm" onClick={onAudioSettings}>{t('viewer.openAudioSettings')}</button>
     </div> : null}
     {tracks.length === 0 ? <p>{t('viewer.noAudioTracks')}</p> : tracks.map(track => <SourceLevel key={track.index}
-      name={track.label} value={levels[track.index] ?? 100} disabled={status !== 'ready'}
+      name={track.label} value={levels[track.index] ?? 100} disabled={tracks.length > 1 && status !== 'ready'}
       onChange={value => setLevels(current => ({...current, [track.index]: value}))} />)}
   </section>;
 }

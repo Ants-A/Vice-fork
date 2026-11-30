@@ -128,15 +128,6 @@ export function Viewer(props: ViewerProps) {
   const clip = props.clip ?? lastClip.current;
 
   const videoRef = useRef<HTMLVideoElement>(null);
-  const [videoGeneration, setVideoGeneration] = useState(0);
-  const [nativeAudioFailed, setNativeAudioFailed] = useState<string | null>(null);
-  const audioResume = useRef<{slug: string; time: number; playing: boolean} | null>(null);
-  const resetAudioVideo = useCallback((slug: string) => {
-    const video = videoRef.current;
-    if (video) audioResume.current = {slug, time: video.currentTime, playing: !video.paused};
-    setNativeAudioFailed(slug);
-    setVideoGeneration(value => value + 1);
-  }, []);
   const timelineRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState({current: 0, duration: 0});
@@ -144,7 +135,7 @@ export function Viewer(props: ViewerProps) {
   const [quality, setQuality] = useState<{slug: string; smaller: boolean} | null>(null);
   const smaller = Boolean(clip && quality?.slug === clip.slug && quality.smaller);
   const source = usePlaybackSession(clip?.slug, playbackUrl(clip, smaller), props.clip !== null);
-  const buffer = useVideoBuffer(videoRef, props.clip !== null, source, clip?.duration ?? 0, videoGeneration);
+  const buffer = useVideoBuffer(videoRef, props.clip !== null, source, clip?.duration ?? 0);
   const [showWaiting, setShowWaiting] = useState(false);
   useEffect(() => {
     if (!props.clip || !buffer.waiting) {
@@ -182,10 +173,11 @@ export function Viewer(props: ViewerProps) {
   const [volume, setVolume] = useState(storedVolume);
   const [muted, setMuted] = useState(storedMuted);
   const [sourceAudioReady, setSourceAudioReady] = useState(false);
+  const [nativeSourceLevel, setNativeSourceLevel] = useState(1);
   const [expanded, setExpanded] = useState(false);
   const [idle, setIdle] = useState(false);
   const [grabbing, setGrabbing] = useState(false);
-  const failed = useVideoFailure(videoRef, mounted, videoGeneration);
+  const failed = useVideoFailure(videoRef, mounted);
   const [keysShown, setKeysShown] = useState(storedKeysShown);
   const [keyIntervals, setKeyIntervals] = useState<KeyInterval[] | null>(null);
 
@@ -224,19 +216,16 @@ export function Viewer(props: ViewerProps) {
       return;
     }
     video.pause();
-    video.volume = volume;
+    video.volume = volume * nativeSourceLevel;
     video.muted = muted || sourceAudioReady;
     video.src = src;
     video.load();
     setPosition({current: 0, duration: clip.duration ?? 0});
-    const resume = audioResume.current;
-    audioResume.current = null;
-    if (resume && resume.slug === clip.slug) video.addEventListener('loadedmetadata', () => { if (videoRef.current !== video || video.getAttribute('src') !== src) return; seekTo(video, resume.time); if (resume.playing && !trimOpen) playQuietly(video); }, {once: true});
-    else if (!trimOpen) playQuietly(video);
+    if (!trimOpen) playQuietly(video);
     void api
       .markViewed(clip.slug)
       .catch(err => console.debug('Recording the view failed', err));
-  }, [clip, trimOpen, open, source, smaller, videoGeneration]);
+  }, [clip, trimOpen, open, source, smaller]);
 
   // The keys kept beside this clip, when there are any (#209).
   const keysSlug = clip?.keys ? clip.slug : null;
@@ -269,7 +258,7 @@ export function Viewer(props: ViewerProps) {
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
-    video.volume = volume;
+    video.volume = volume * nativeSourceLevel;
     video.muted = muted || sourceAudioReady;
   });
 
@@ -666,7 +655,6 @@ export function Viewer(props: ViewerProps) {
             onClick={toggle}
             onDoubleClick={toggleExpanded}>
             <video
-              key={videoGeneration}
               ref={videoRef}
               className="viewer-video"
               playsInline
@@ -787,7 +775,7 @@ export function Viewer(props: ViewerProps) {
               ))}
             </div>
 
-            <ViewerAudioSources clip={clip} videoRef={videoRef} active={open && !trimOpen} volume={volume} muted={muted} onReadyChange={setSourceAudioReady} nativeDisabled={nativeAudioFailed === clip?.slug} onNativeFailure={resetAudioVideo} videoGeneration={videoGeneration} onAudioSettings={props.onAudioSettings} />
+            <ViewerAudioSources clip={clip} videoRef={videoRef} active={open && !trimOpen} volume={volume} muted={muted} onReadyChange={setSourceAudioReady} onNativeLevelChange={setNativeSourceLevel} onAudioSettings={props.onAudioSettings} />
             <div hidden>
             <div className="viewer-hl-head">
               <span className="eyebrow">{t('viewer.highlightsHeading')}</span>
