@@ -52,7 +52,10 @@ script = r'''(() => {
   const video = document.querySelector('.viewer-video');
   if (s.stage === 2 && video?.readyState >= 2 && video.currentTime > .5) {
     const input = document.querySelector('.viewer-source input[type=range]');
-    if (input && !input.disabled) {
+    const wave = document.querySelector('.viewer-source-wave svg');
+    if (input && !input.disabled && wave?.querySelectorAll('rect').length === 160) {
+      const rect = wave.getBoundingClientRect();
+      s.waveform = {bars: wave.querySelectorAll('rect').length, width: rect.width, height: rect.height};
       const set = value => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value); input.dispatchEvent(new Event('input', {bubbles: true})); };
       set(__LEVEL__);
       if (__RAPID__) setTimeout(() => set('99'), 10);
@@ -64,6 +67,8 @@ script = r'''(() => {
     window.testAnalyser?.getFloatTimeDomainData(data);
     s.samples.push({time: video.currentTime, rms: Math.sqrt(data.reduce((sum, x) => sum + x*x, 0) / data.length)});
     s.gain = window.testGain?.gain.value;
+    s.rangeValue = document.querySelector('.viewer-source input[type=range]')?.value;
+    s.percentValue = document.querySelector('.viewer-source-percent input')?.value;
     if (performance.now() - s.started > 7000) s.stage = 4;
   }
   return JSON.stringify(s);
@@ -102,4 +107,6 @@ print(json.dumps(result))
 samples = result.get('samples', [])
 frozen = sum(b['time'] - a['time'] < .05 for a, b in zip(samples, samples[1:]))
 gain_ok = level != 400 or rapid or (result.get('gain') == 4 and sum(x['rms'] > .01 for x in samples[3:]) >= len(samples[3:]) * .9)
-sys.exit(0 if result.get('stage') == 4 and len(samples) >= 10 and frozen <= 1 and gain_ok else 1)
+expected = '99' if rapid else str(level)
+wave = result.get('waveform', {})
+sys.exit(0 if result.get('rangeValue') == expected and result.get('percentValue') == expected and wave.get('bars') == 160 and wave.get('width', 0) > 100 and wave.get('height', 0) > 0 and result.get('stage') == 4 and len(samples) >= 10 and frozen <= 1 and gain_ok else 1)

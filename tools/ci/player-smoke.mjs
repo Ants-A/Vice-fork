@@ -103,7 +103,7 @@ try {
   for (const name of ['run', 'clips', 'images', 'bin', 'tmp']) await fs.mkdir(path.join(root, name));
   const supplied = process.env.VICE_SMOKE_MEDIA;
   const audioSmoke = process.env.VICE_SMOKE_AUDIO === '1';
-  const fixtureArgs = audioSmoke ? ['-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=15', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-f', 'lavfi', '-i', 'sine=frequency=880:sample_rate=48000', '-t', '8', '-map', '0:v', '-map', '1:a', '-map', '2:a', '-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '1', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-metadata:s:a:0', 'title=Device', '-metadata:s:a:1', 'title=Microphone', '-movflags', '+faststart'] : supplied && process.env.VICE_SMOKE_REMOTE_SOURCE === '1'
+  const fixtureArgs = audioSmoke ? ['-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=15', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-f', 'lavfi', '-i', 'sine=frequency=880:sample_rate=48000', '-t', '8', '-map', '0:v', '-map', '1:a', '-map', '2:a', '-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '1', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-filter:a:0', "volume='if(lt(mod(t,4),2),0.15,1)':eval=frame", '-filter:a:1', "volume='if(lt(mod(t,4),2),1,0.15)':eval=frame", '-metadata:s:a:0', 'title=Device', '-metadata:s:a:1', 'title=Microphone', '-movflags', '+faststart'] : supplied && process.env.VICE_SMOKE_REMOTE_SOURCE === '1'
     ? ['-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=15', '-t', '8', '-c:v', 'libx265', '-x265-params', 'pools=none:frame-threads=1:log-level=error', '-threads', '1', '-pix_fmt', 'yuv420p', '-movflags', '+faststart']
     : supplied ? ['-i', supplied, '-t', '8', '-map', '0:v:0', '-c', 'copy', '-movflags', '+faststart']
     : ['-f', 'lavfi', '-i', `testsrc2=size=${original ? '1280x720:rate=60' : '320x180:rate=15'}`, '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', process.env.VICE_NATIVE_AUDIO_TEST === '1' ? '16' : continuitySmoke ? '30' : '8', '-c:v', 'libx264', '-preset', 'ultrafast', ...(original && !continuitySmoke ? ['-b:v', '45M', '-minrate', '45M', '-maxrate', '45M', '-bufsize', '90M', '-x264-params', 'nal-hrd=cbr:force-cfr=1'] : []), '-threads', '1', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart'];
@@ -449,6 +449,19 @@ esac
   }
   if (audioSmoke) {
     await until(() => cdp.evaluate(`document.querySelectorAll('.viewer-source input[type=range]:not(:disabled)').length === 2`), 'separate audio streams did not become ready', 30000);
+    await until(() => cdp.evaluate(`Array.from(document.querySelectorAll('.viewer-source-wave svg')).length === 2 && Array.from(document.querySelectorAll('.viewer-source-wave svg')).every(svg=>svg.querySelectorAll('rect').length===160)`), 'per-track waveforms did not load', 30000);
+    const waves = await cdp.evaluate(`Array.from(document.querySelectorAll('.viewer-source-wave svg')).map(svg=>Array.from(svg.querySelectorAll('rect')).map(rect=>Number(rect.getAttribute('height'))))`);
+    assert(waves.every(wave => Math.max(...wave) > Math.min(...wave) * 1.5), 'waveform must depict changing source amplitude');
+    assert(waves[0][20] < waves[0][60] && waves[1][20] > waves[1][60], 'waveforms must represent their own source tracks');
+    const metadataClip = await (await fetch(`${base}/api/clips/smoke`)).json();
+    await cdp.evaluate(`{const original=window.fetch;window.__viceSmoke.waveformRequests=0;window.__viceSmoke.restoreWaveformFetch=()=>window.fetch=original;window.fetch=(url,init)=>{const u=String(url);if(u.includes('/waveform/'))window.__viceSmoke.waveformRequests++;if(u.endsWith('/api/clips/smoke'))return new Promise(()=>{});return original(url,init)};window.__viceSmoke.socket.onmessage({data:JSON.stringify({type:'clip_saved',clip:{...${JSON.stringify(metadataClip)},metadata_pending:true}})});}`);
+    await until(() => cdp.evaluate(`document.querySelectorAll('.viewer-source-wave svg').length===0`), 'pending metadata did not clear old waveforms');
+    assert.equal(await cdp.evaluate(`window.__viceSmoke.waveformRequests`), 0, 'waveform must wait for metadata');
+    await cdp.evaluate(`window.__viceSmoke.socket.onmessage({data:JSON.stringify({type:'clip_saved',clip:${JSON.stringify(metadataClip)}})})`);
+    await until(() => cdp.evaluate(`document.querySelectorAll('.viewer-source-wave svg').length===2`), 'waveforms did not load when metadata became ready', 30000);
+    assert.equal(await cdp.evaluate(`window.__viceSmoke.waveformRequests`), 2, 'one waveform request per track should follow metadata readiness');
+    await cdp.evaluate(`window.__viceSmoke.restoreWaveformFetch()`);
+
     const initialLevels = await cdp.evaluate(`Array.from(document.querySelectorAll('.viewer-source input[type=range]')).map(i=>Number(i.value))`);
     assert.deepEqual(initialLevels, [100, 100], 'audio sources should start at 100%');
     await cdp.evaluate(`{const inputs=document.querySelectorAll('.viewer-source input[type=range]');for(const [i,value] of [[0,400],[1,50]]){Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(inputs[i],value);inputs[i].dispatchEvent(new Event('input',{bubbles:true}));}}`);

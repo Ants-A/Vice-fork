@@ -348,3 +348,158 @@ async fn daemon_api_media_lifecycle_and_public_isolation() {
     }
     panic!("daemon failed to shut down");
 }
+
+#[tokio::test]
+async fn waveform_endpoint_returns_real_tracks_and_rejects_invalid_indices() {
+    if Command::new("ffmpeg").arg("-version").output().is_err()
+        || Command::new("ffprobe").arg("-version").output().is_err()
+    {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for name in ["run", "clips", "images", "bin"] {
+        std::fs::create_dir(root.join(name)).unwrap();
+    }
+    let source = root.join("clips/wave.mp4");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=32x32:rate=10:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=44100:cl=stereo",
+            "-t",
+            "2",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "1",
+            "-c:a",
+            "aac",
+            "-y",
+        ])
+        .arg(&source)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let fake = root.join("bin/gpu-screen-recorder");
+    std::fs::write(&fake, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cfg = vice::config::Config::default();
+    let port = free_port();
+    cfg.sharing.port = port;
+    cfg.sharing.enabled = false;
+    cfg.recording.backend = "gsr".into();
+    cfg.recording.gsr_source = "native".into();
+    cfg.output.directory = root.join("clips").to_string_lossy().into();
+    cfg.output.image_directory = root.join("images").to_string_lossy().into();
+    cfg.discord.enabled = false;
+    cfg.updates.check_on_start = false;
+    cfg.hotkeys.clip.clear();
+    let config = root.join("config.toml");
+    std::fs::write(&config, toml::to_string(&cfg).unwrap()).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_vice"))
+        .args(["start", "--no-open-ui"])
+        .env("VICE_CONFIG", &config)
+        .env("VICE_DATA_DIR", root.join("data"))
+        .env("VICE_CACHE_DIR", root.join("cache"))
+        .env("XDG_RUNTIME_DIR", root.join("run"))
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", root.join("bin").display()),
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut daemon = Daemon(child);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap();
+    let base = format!("http://127.0.0.1:{port}");
+    let mut ready = false;
+    for _ in 0..150 {
+        if client
+            .get(format!("{base}/api/status"))
+            .send()
+            .await
+            .is_ok()
+        {
+            ready = true;
+            break;
+        }
+        assert!(
+            daemon.0.try_wait().unwrap().is_none(),
+            "daemon exited before startup"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ready);
+    let first: Value = client
+        .get(format!("{base}/api/clips/wave/waveform/0"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let second: Value = client
+        .get(format!("{base}/api/clips/wave/waveform/1"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tone = first["peaks"].as_array().unwrap();
+    let silence = second["peaks"].as_array().unwrap();
+    assert_eq!(tone.len(), 160);
+    assert_eq!(silence.len(), 160);
+    assert!(tone.iter().any(|value| value.as_f64().unwrap() > 0.05));
+    assert!(silence.iter().all(|value| value.as_f64().unwrap() < 0.001));
+    assert_eq!(
+        client
+            .get(format!("{base}/api/clips/wave/waveform/2"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/api/clips/wave/waveform/bad"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        std::fs::read_dir(root.join("cache/waveforms"))
+            .unwrap()
+            .count(),
+        2
+    );
+}

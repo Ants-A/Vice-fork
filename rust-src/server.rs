@@ -24,7 +24,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     process::Command,
     sync::{Mutex, RwLock, Semaphore, broadcast, watch},
 };
@@ -74,6 +74,7 @@ pub struct AppState {
     status_cache: std::sync::Mutex<Option<Value>>,
     managed_names: RwLock<crate::media_names::Names>,
     pub transcodes: Semaphore,
+    waveform_slots: Semaphore,
     trim_slots: Semaphore,
     trim_locks: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
     pub preview_jobs: Mutex<HashMap<PathBuf, Arc<crate::stream_preview::PreviewJob>>>,
@@ -338,6 +339,7 @@ impl AppState {
             status_cache: std::sync::Mutex::new(None),
             managed_names: RwLock::new(managed_names),
             transcodes: Semaphore::new(1),
+            waveform_slots: Semaphore::new(1),
             trim_slots: Semaphore::new(2),
             trim_locks: Mutex::new(HashMap::new()),
             preview_jobs: Mutex::new(HashMap::new()),
@@ -682,7 +684,7 @@ impl AppState {
         Self::remove_cached_media(&cache_prefix(path), false, discard_discord).await;
     }
     async fn remove_cached_media(prefix: &str, exact_revision: bool, discard_discord: bool) {
-        for dir in ["thumbs", "proxies", "audio", "discord"] {
+        for dir in ["thumbs", "proxies", "audio", "waveforms", "discord"] {
             if dir == "discord" && !discard_discord {
                 continue;
             }
@@ -1710,6 +1712,141 @@ fn audio_extraction_args(path: &FsPath, index: usize, copy: bool) -> Vec<String>
     }
     args.extend(["-f".into(), "ipod".into()]);
     args
+}
+
+const WAVEFORM_BUCKETS: usize = 160;
+const WAVEFORM_SAMPLE_RATE: u64 = 48_000;
+const WAVEFORM_MAX_SECONDS: f64 = 8.0 * 60.0 * 60.0;
+
+/// Decode bounded stereo samples incrementally so opposite-phase channels do not cancel.
+async fn decode_waveform(source: &FsPath, index: usize, duration: f64) -> Result<Vec<f32>> {
+    if !duration.is_finite() || duration <= 0.0 || duration > WAVEFORM_MAX_SECONDS {
+        bail!("recording duration is not supported for waveform generation");
+    }
+    let expected_frames = (duration * WAVEFORM_SAMPLE_RATE as f64).ceil().max(1.0) as u64;
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-threads",
+            "1",
+            "-filter_threads",
+            "1",
+            "-i",
+        ])
+        .arg(source)
+        .args([
+            "-map",
+            &format!("0:a:{index}"),
+            "-t",
+            &duration.to_string(),
+            "-vn",
+            "-af",
+            "aresample=48000:async=1:first_pts=0",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-f",
+            "s16le",
+            "pipe:1",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("start waveform decoder")?;
+    // Waveforms are optional background work; avoid competing with playback.
+    if let Some(pid) = child.id() {
+        unsafe {
+            libc::setpriority(libc::PRIO_PROCESS, pid, 10);
+        }
+    }
+    let mut output = child
+        .stdout
+        .take()
+        .context("waveform decoder output unavailable")?;
+    let decode = async {
+        let mut peaks = vec![0.0_f32; WAVEFORM_BUCKETS];
+        let mut pending = Vec::with_capacity(8196);
+        let mut buffer = [0_u8; 8192];
+        let mut frame = 0_u64;
+        loop {
+            let read = output.read(&mut buffer).await?;
+            if read == 0 {
+                break;
+            }
+            pending.extend_from_slice(&buffer[..read]);
+            let consumed = pending.len() / 4 * 4;
+            for sample in pending[..consumed].as_chunks::<4>().0 {
+                let left = i16::from_le_bytes([sample[0], sample[1]]) as f32;
+                let right = i16::from_le_bytes([sample[2], sample[3]]) as f32;
+                let bucket = ((frame.saturating_mul(WAVEFORM_BUCKETS as u64) / expected_frames)
+                    as usize)
+                    .min(WAVEFORM_BUCKETS - 1);
+                peaks[bucket] = peaks[bucket].max(left.abs().max(right.abs()) / 32768.0);
+                frame += 1;
+            }
+            pending.drain(..consumed);
+        }
+        let status = child.wait().await?;
+        if !status.success() || frame == 0 {
+            bail!("could not decode the audio waveform");
+        }
+        Ok::<_, anyhow::Error>(peaks)
+    };
+    tokio::time::timeout(Duration::from_secs(120), decode)
+        .await
+        .context("waveform generation timed out")?
+}
+
+async fn cached_waveform(
+    s: &Shared,
+    source: &FsPath,
+    index: usize,
+    duration: f64,
+) -> Result<Vec<f32>> {
+    cached_waveform_in(s, &cache_dir(), source, index, duration).await
+}
+
+async fn cached_waveform_in(
+    s: &Shared,
+    root: &FsPath,
+    source: &FsPath,
+    index: usize,
+    duration: f64,
+) -> Result<Vec<f32>> {
+    let key = filesystem_cache_key(source).await?;
+    let target = root.join("waveforms").join(format!("{key}-v2-{index}.json"));
+    let lock = s.cache_lock(&target).await;
+    let _guard = lock.lock().await;
+    if tokio::fs::metadata(&target)
+        .await
+        .is_ok_and(|m| m.len() <= 8192)
+        && let Ok(bytes) = tokio::fs::read(&target).await
+        && let Ok(peaks) = serde_json::from_slice::<Vec<f32>>(&bytes)
+        && peaks.len() == WAVEFORM_BUCKETS
+        && peaks
+            .iter()
+            .all(|p| p.is_finite() && (0.0..=1.0).contains(p))
+    {
+        return Ok(peaks);
+    }
+    let _slot = tokio::time::timeout(Duration::from_secs(30), s.waveform_slots.acquire())
+        .await
+        .context("waveform generation queue timed out")??;
+    let peaks = decode_waveform(source, index, duration).await?;
+    if filesystem_cache_key(source).await? != key {
+        bail!("the clip changed while its waveform was being prepared; retry");
+    }
+    tokio::fs::create_dir_all(target.parent().context("waveform cache directory")?).await?;
+    let temporary =
+        MediaTemp(target.with_file_name(format!(".{}.json", uuid::Uuid::new_v4().simple())));
+    tokio::fs::write(&temporary.0, serde_json::to_vec(&peaks)?).await?;
+    tokio::fs::rename(&temporary.0, &target).await?;
+    Ok(peaks)
 }
 
 /// Publish complete cache files atomically, deduplicate concurrent requests, and
@@ -2745,6 +2882,18 @@ async fn media_api(
             clipboard(&path, true).await?;
             ok(json!({"ok":true}))
         }
+        ("GET", ["waveform", index]) if !image => {
+            let index: usize = index.parse().map_err(|_| bad("invalid audio track"))?;
+            let meta = s.meta(&path).await;
+            if index >= meta["audio_streams"].as_u64().unwrap_or(0) as usize {
+                return Err(missing());
+            }
+            let duration = meta["duration"]
+                .as_f64()
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .ok_or_else(|| bad("recording duration unavailable"))?;
+            ok(json!({"peaks": cached_waveform(&s, &path, index, duration).await?}))
+        }
         ("GET", ["audio", index]) => {
             let index: usize = index.parse().map_err(|_| bad("invalid audio track"))?;
             let meta = s.meta(&path).await;
@@ -3651,6 +3800,191 @@ async fn start_export(s: Shared, body: Value) -> ApiResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn waveform_tracks_timing_and_preserves_opposite_phase_channels() {
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tracks.mka");
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "aevalsrc=if(lt(t\\,1)\\,0.5*sin(2*PI*440*t)\\,0)|-if(lt(t\\,1)\\,0.5*sin(2*PI*440*t)\\,0):s=8000:d=2", "-f", "lavfi", "-i", "anullsrc=r=8000:cl=stereo", "-t", "2", "-map", "0:a", "-map", "1:a", "-c:a", "pcm_s16le", "-y"])
+            .arg(&path).status().unwrap();
+        assert!(status.success());
+        let first = decode_waveform(&path, 0, 2.0).await.unwrap();
+        let second = decode_waveform(&path, 1, 2.0).await.unwrap();
+        assert_eq!(first.len(), WAVEFORM_BUCKETS);
+        assert!(first[..70].iter().all(|peak| *peak > 0.4 && *peak <= 1.0));
+        assert!(first[90..].iter().all(|peak| *peak < 0.001));
+        assert!(second.iter().all(|peak| *peak < 0.001));
+        assert!(decode_waveform(&path, 2, 2.0).await.is_err());
+        assert!(decode_waveform(&path, 0, f64::NAN).await.is_err());
+    }
+    #[tokio::test]
+    async fn waveform_cache_deduplicates_and_tracks_file_revisions() {
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.mka");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+                "-c:a",
+                "pcm_s16le",
+                "-y",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let state = AppState::new(Config::default());
+        let (a, b) = tokio::join!(
+            cached_waveform_in(&state, dir.path(), &path, 0, 1.0),
+            cached_waveform_in(&state, dir.path(), &path, 0, 1.0)
+        );
+        assert_eq!(a.unwrap(), b.unwrap());
+        let cache = dir.path().join("waveforms");
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
+        let key = cache_key(&path);
+        std::fs::write(
+            cache.join(format!("{key}-v2-0.json")),
+            serde_json::to_vec(&vec![0.25_f32; WAVEFORM_BUCKETS]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            cached_waveform_in(&state, dir.path(), &path, 0, 1.0)
+                .await
+                .unwrap(),
+            vec![0.25; WAVEFORM_BUCKETS]
+        );
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"revision")
+            .unwrap();
+        assert_ne!(
+            cached_waveform_in(&state, dir.path(), &path, 0, 1.0)
+                .await
+                .unwrap(),
+            vec![0.25; WAVEFORM_BUCKETS]
+        );
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 2);
+    }
+    #[tokio::test]
+    async fn waveform_respects_audio_start_offset_and_short_stream() {
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("offset.mkv");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=32x32:rate=10:duration=2",
+                "-itsoffset",
+                "0.5",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=8000:duration=1",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-c:v",
+                "ffv1",
+                "-c:a",
+                "pcm_s16le",
+                "-y",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let peaks = decode_waveform(&path, 0, 2.0).await.unwrap();
+        assert!(
+            peaks[..35].iter().all(|p| *p < 0.001),
+            "initial silence: {peaks:?}"
+        );
+        assert!(
+            peaks[45..115].iter().all(|p| *p > 0.05),
+            "audio region: {peaks:?}"
+        );
+        assert!(
+            peaks[125..].iter().all(|p| *p < 0.001),
+            "end silence: {peaks:?}"
+        );
+    }
+    #[tokio::test]
+    async fn waveform_preserves_audio_timestamp_gaps() {
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gap.mkv");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=32x32:rate=10:duration=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=8000:duration=2",
+                "-filter:a",
+                "aselect=not(between(t\\,0.7\\,1.3))",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-c:v",
+                "ffv1",
+                "-c:a",
+                "pcm_s16le",
+                "-y",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let peaks = decode_waveform(&path, 0, 2.0).await.unwrap();
+        assert!(peaks[10..40].iter().all(|p| *p > 0.05));
+        assert!(peaks[65..95].iter().all(|p| *p < 0.001), "gap: {peaks:?}");
+        assert!(peaks[120..150].iter().all(|p| *p > 0.05));
+    }
     #[tokio::test]
     async fn running_thumbnail_stops_when_playback_begins() {
         let dir = tempfile::tempdir().unwrap();

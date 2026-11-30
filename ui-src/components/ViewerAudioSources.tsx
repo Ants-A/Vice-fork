@@ -166,12 +166,28 @@ export function ViewerAudioSources({clip, videoRef, active, volume, muted, onRea
       <button type="button" className="btn btn-quiet btn-sm" onClick={onAudioSettings}>{t('viewer.openAudioSettings')}</button>
     </div> : null}
     {tracks.length === 0 ? <p>{t('viewer.noAudioTracks')}</p> : tracks.map(track => <SourceLevel key={track.index}
-      name={track.label} value={levels[track.index] ?? 100} disabled={tracks.length > 1 && status !== 'ready'}
+      name={track.label} clip={clip} index={track.index} value={levels[track.index] ?? 100} disabled={tracks.length > 1 && status !== 'ready'}
       onChange={value => setLevelState(current => ({slug: clip?.slug, values: {...(current.slug === clip?.slug ? current.values : EMPTY_LEVELS), [track.index]: value}}))} />)}
   </section>;
 }
 
-function SourceLevel({name, value, disabled, onChange}: {name: string; value: number; disabled: boolean; onChange: (value: number) => void}) {
+function SourceLevel({name, clip, index, value, disabled, onChange}: {name: string; clip: Clip | null; index: number; value: number; disabled: boolean; onChange: (value: number) => void}) {
+  const [peaks, setPeaks] = useState<number[]>([]);
+  useEffect(() => {
+    setPeaks([]);
+    if (!clip || clip.metadata_pending) return;
+    const abort = new AbortController();
+    const revision = new URL(clip.video_url, window.location.href).search;
+    fetch(`/api/clips/${encodeURIComponent(clip.slug)}/waveform/${index}${revision}`, {signal: abort.signal})
+      .then(response => response.ok ? response.json() : Promise.reject(new Error('waveform unavailable')))
+      .then(data => {
+        if (!abort.signal.aborted && Array.isArray(data.peaks)) {
+          setPeaks(data.peaks.slice(0, 512).map((peak: unknown) => typeof peak === 'number' && Number.isFinite(peak) ? Math.max(0, Math.min(1, peak)) : 0));
+        }
+      }).catch(() => {});
+    return () => abort.abort();
+  }, [clip?.slug, clip?.video_url, clip?.metadata_pending, index]);
+  const peakMax = Math.max(0, ...peaks);
   const [draft, setDraft] = useState(String(value));
   const cancel = useRef(false);
   useEffect(() => { setDraft(String(value)); }, [value]);
@@ -184,8 +200,13 @@ function SourceLevel({name, value, disabled, onChange}: {name: string; value: nu
   };
   return <div className="viewer-source">
     <span className="viewer-source-name">{name}</span>
-    <input type="range" disabled={disabled} min="0" max="400" step="1" value={value}
-      aria-label={t('viewer.audioVolume', {name})} onChange={event => onChange(Number(event.target.value))} />
+    <div className="viewer-source-wave">
+      {peaks.length ? <svg viewBox={`0 0 ${peaks.length} 100`} preserveAspectRatio="none" aria-hidden="true">
+        {peaks.map((peak, i) => <rect key={i} x={i + 0.16} y={50 - Math.max(2, Math.sqrt(peakMax ? peak / peakMax : 0) * 46)} width={0.68} height={Math.max(4, Math.sqrt(peakMax ? peak / peakMax : 0) * 92)} />)}
+      </svg> : <span className="viewer-source-wave-empty" aria-hidden="true" />}
+      <input type="range" disabled={disabled} min="0" max="400" step="1" value={value}
+        aria-label={t('viewer.audioVolume', {name})} onChange={event => onChange(Number(event.target.value))} />
+    </div>
     <label className="viewer-source-percent mono">
       <input type="text" inputMode="numeric" disabled={disabled} value={draft} aria-label={t('viewer.audioVolumePercent', {name})}
         onChange={event => setDraft(event.target.value)} onFocus={event => event.currentTarget.select()} onBlur={commit}
