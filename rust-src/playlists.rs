@@ -152,6 +152,7 @@ pub struct PlaylistStore {
     pub load_error: String,
     playlists: Vec<Value>,
     dismissed_auto: HashSet<String>,
+    dismissed_members: HashSet<(String, String)>,
 }
 impl PlaylistStore {
     pub fn new(path: PathBuf) -> Self {
@@ -161,6 +162,7 @@ impl PlaylistStore {
             load_error: String::new(),
             playlists: vec![],
             dismissed_auto: HashSet::new(),
+            dismissed_members: HashSet::new(),
         };
         s.load();
         s
@@ -168,6 +170,7 @@ impl PlaylistStore {
     pub fn load(&mut self) {
         self.playlists.clear();
         self.dismissed_auto.clear();
+        self.dismissed_members.clear();
         self.loaded_from_disk = false;
         self.load_error.clear();
         let result = (|| -> Result<()> {
@@ -190,6 +193,8 @@ impl PlaylistStore {
                         .collect()
                 })
                 .unwrap_or_default();
+            self.dismissed_members =
+                serde_json::from_value(data["dismissed_members"].clone()).unwrap_or_default();
             self.loaded_from_disk = true;
             Ok(())
         })();
@@ -200,9 +205,11 @@ impl PlaylistStore {
     pub fn save(&self) -> Result<()> {
         let mut dismissed: Vec<_> = self.dismissed_auto.iter().cloned().collect();
         dismissed.sort();
+        let mut members: Vec<_> = self.dismissed_members.iter().collect();
+        members.sort();
         atomic_json(
             &self.path,
-            &json!({"version":1,"playlists":self.playlists,"dismissed_auto":dismissed}),
+            &json!({"version":1,"playlists":self.playlists,"dismissed_auto":dismissed,"dismissed_members":members}),
         )
     }
     pub fn list_playlists(&self) -> Vec<Value> {
@@ -319,16 +326,26 @@ impl PlaylistStore {
     }
     pub fn add_clip(&mut self, pid: &str, slug: &str) -> Result<Value> {
         let i = self.index(pid)?;
+        let cleared = self.dismissed_members
+            .remove(&(pid.to_owned(), slug.to_owned()));
         let mut s = slugs(&self.playlists[i]);
+        let mut changed = cleared;
         if !s.iter().any(|s| s == slug) {
             s.push(slug.into());
             self.playlists[i]["clip_slugs"] = json!(s);
+            changed = true;
+        }
+        if changed {
             self.save()?;
         }
         Ok(self.playlists[i].clone())
     }
     pub fn remove_clip(&mut self, pid: &str, slug: &str) -> Result<()> {
         let i = self.index(pid)?;
+        if self.playlists[i]["kind"] == "auto" {
+            self.dismissed_members
+                .insert((pid.to_owned(), slug.to_owned()));
+        }
         let mut s = slugs(&self.playlists[i]);
         s.retain(|s| s != slug);
         self.playlists[i]["clip_slugs"] = json!(s);
@@ -358,6 +375,13 @@ impl PlaylistStore {
             self.dismissed_auto.remove(&key);
         }
         let pid = format!("auto:{key}");
+        if from_backfill
+            && self
+                .dismissed_members
+                .contains(&(pid.clone(), slug.to_owned()))
+        {
+            return Ok(false);
+        }
         let i = if let Ok(i) = self.index(&pid) {
             i
         } else {
@@ -374,6 +398,17 @@ impl PlaylistStore {
     }
     pub fn on_clip_renamed(&mut self, old: &str, new: &str) -> Result<bool> {
         let mut changed = false;
+        let renamed: Vec<_> = self
+            .dismissed_members
+            .iter()
+            .filter(|(_, slug)| slug == old)
+            .cloned()
+            .collect();
+        for (pid, slug) in renamed {
+            self.dismissed_members.remove(&(pid.clone(), slug));
+            self.dismissed_members.insert((pid, new.to_owned()));
+            changed = true;
+        }
         for p in &mut self.playlists {
             let mut ss = slugs(p);
             for s in &mut ss {
@@ -391,6 +426,9 @@ impl PlaylistStore {
     }
     pub fn on_clip_deleted(&mut self, slug: &str) -> Result<bool> {
         let mut changed = false;
+        let before = self.dismissed_members.len();
+        self.dismissed_members.retain(|(_, member)| member != slug);
+        changed |= before != self.dismissed_members.len();
         for p in &mut self.playlists {
             let mut ss = slugs(p);
             let len = ss.len();
@@ -417,6 +455,12 @@ impl PlaylistStore {
             for r in records {
                 let pid = text(&r, "id").to_owned();
                 if pid.is_empty() {
+                    continue;
+                }
+                if self
+                    .dismissed_members
+                    .contains(&(pid.clone(), slug.clone()))
+                {
                     continue;
                 }
                 let rev = r["rev"].as_i64().unwrap_or(0);
@@ -454,6 +498,12 @@ impl PlaylistStore {
             for r in records {
                 let pid = text(&r, "id").to_owned();
                 if pid.is_empty() {
+                    continue;
+                }
+                if self
+                    .dismissed_members
+                    .contains(&(pid.clone(), slug.clone()))
+                {
                     continue;
                 }
                 if r["kind"] == "auto"
@@ -503,6 +553,7 @@ impl PlaylistStore {
         self.playlists.retain(|p| !Self::prunable(p));
         if seed_auto {
             let re = regex::Regex::new(r"^(?:img:)?Vice_(?:Clip|Session|Shot)_\d+_(.+)$").unwrap();
+            let imported = regex::Regex::new(r"^(.+)_\d{13}$").unwrap();
             let mut ss: Vec<_> = existing.iter().collect();
             ss.sort();
             for slug in ss {
@@ -513,6 +564,11 @@ impl PlaylistStore {
                         .cloned()
                         .unwrap_or_else(|| tag.replace('-', " "));
                     changed |= self.record_auto(tag, slug, Some(&display), true)?;
+                } else if self.game_for(slug).is_none()
+                    && let Some(c) = imported.captures(slug)
+                    && let Some(display) = index.get(&game_key(&c[1]))
+                {
+                    changed |= self.record_auto(display, slug, Some(display), true)?;
                 }
             }
         }
@@ -592,6 +648,39 @@ mod tests {
         s.delete("auto:game-2").unwrap();
         assert!(!s.record_auto("Game 2", "b", None, true).unwrap());
         assert!(s.record_auto("Game 2", "b", None, false).unwrap());
+        let _ = std::fs::remove_file(s.path);
+    }
+    #[test]
+    fn backfill_recovers_known_imported_games_without_overriding_membership() {
+        let mut s = store();
+        let index = build_tag_index(&[]);
+        let clip = "Cyberpunk-2077_1784199905875";
+        let other = "Cyberpunk-2077_1784199905874";
+        s.record_auto("Other game", other, None, false).unwrap();
+        let existing = [
+            clip,
+            other,
+            "Unknown-Game_1784199905873",
+            "Vice_Clip_1_Cyberpunk-2077",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        s.backfill(&existing, &index, true).unwrap();
+        assert_eq!(s.game_for(clip).as_deref(), Some("Cyberpunk 2077"));
+        assert_eq!(s.game_for(other).as_deref(), Some("Other game"));
+        assert_eq!(s.game_for("Unknown-Game_1784199905873"), None);
+        assert_eq!(
+            s.game_for("Vice_Clip_1_Cyberpunk-2077").as_deref(),
+            Some("Cyberpunk 2077")
+        );
+        s.remove_clip("auto:cyberpunk-2077", clip).unwrap();
+        let mut s = PlaylistStore::new(s.path.clone());
+        s.backfill(&existing, &index, true).unwrap();
+        assert_eq!(s.game_for(clip), None);
+        s.delete("auto:cyberpunk-2077").unwrap();
+        s.backfill(&existing, &index, true).unwrap();
+        assert_eq!(s.game_for(clip), None);
         let _ = std::fs::remove_file(s.path);
     }
     #[test]

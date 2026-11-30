@@ -457,6 +457,8 @@ impl AppState {
     /// Recover portable playlist membership before seeding filename game tags.
     /// JSON definitions win when a usable store already exists.
     pub async fn recover_library(self: &Arc<Self>) -> Result<()> {
+        // Serialize the snapshot and pruning with library edits.
+        let _edit = self.edits.lock().await;
         let files = self.files.read().await.clone();
         let identities = self.identities.read().await.clone();
         let tags = self.tag_cache.lock().await;
@@ -4391,6 +4393,39 @@ mod tests {
                 .list_playlists()
                 .iter()
                 .any(|p| p["id"] == playlist["id"])
+        );
+    }
+    #[tokio::test]
+    async fn recovery_waits_for_in_progress_library_edit_before_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(Config::default());
+        state.files.write().await.clear();
+        state.images.write().await.clear();
+        state.cfg.write().await.output.auto_playlist_by_game = false;
+        *state.playlists.lock().await = PlaylistStore::new(dir.path().join("playlists.json"));
+        let edit = state.edits.lock().await;
+        let recovering = tokio::spawn({
+            let state = state.clone();
+            async move { state.recover_library().await.unwrap() }
+        });
+        tokio::task::yield_now().await;
+        assert!(!recovering.is_finished());
+        state
+            .files
+            .write()
+            .await
+            .insert("new-clip".into(), dir.path().join("new-clip.mp4"));
+        state
+            .playlists
+            .lock()
+            .await
+            .record_auto("Game", "new-clip", None, false)
+            .unwrap();
+        drop(edit);
+        recovering.await.unwrap();
+        assert_eq!(
+            state.playlists.lock().await.game_for("new-clip").as_deref(),
+            Some("Game")
         );
     }
     #[test]
