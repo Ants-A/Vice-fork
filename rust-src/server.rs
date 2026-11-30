@@ -1692,6 +1692,26 @@ async fn serve_video_file(
         }))
     }))
 }
+fn audio_extraction_args(path: &FsPath, index: usize, copy: bool) -> Vec<String> {
+    let mut args = vec![
+        "ffmpeg".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-i".into(),
+        path.to_string_lossy().into(),
+        "-map".into(),
+        format!("0:a:{index}"),
+        "-vn".into(),
+        "-c:a".into(),
+        if copy { "copy" } else { "aac" }.into(),
+    ];
+    if !copy {
+        args.extend(["-b:a".into(), "192k".into()]);
+    }
+    args.extend(["-f".into(), "ipod".into()]);
+    args
+}
+
 /// Publish complete cache files atomically, deduplicate concurrent requests, and
 /// reject a result whose source was edited while FFmpeg was reading it.
 #[allow(clippy::too_many_arguments)]
@@ -2728,31 +2748,49 @@ async fn media_api(
             if index >= meta["audio_streams"].as_u64().unwrap_or(0) as usize {
                 return Err(missing());
             }
-            let args = vec![
-                "ffmpeg".into(),
-                "-loglevel".into(),
-                "error".into(),
-                "-i".into(),
-                path.to_string_lossy().into(),
-                "-map".into(),
-                format!("0:a:{index}"),
-                "-vn".into(),
-                "-c:a".into(),
-                "aac".into(),
-                "-f".into(),
-                "ipod".into(),
-            ];
-            let out = cached_media(
+            let codec = match meta["audio_tracks"][index]["codec"].as_str() {
+                Some(codec) if !codec.is_empty() => codec.to_owned(),
+                _ => media::probe_media(&path)
+                    .await
+                    .ok()
+                    .and_then(|info| {
+                        info.audio_tracks
+                            .get(index)
+                            .and_then(|track| track["codec"].as_str())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_default(),
+            };
+            let args = |copy| audio_extraction_args(&path, index, copy);
+            let copy = codec == "aac";
+            let result = cached_media(
                 &s,
                 &path,
                 "audio",
                 "m4a",
-                &format!("-{index}"),
-                args,
+                &format!("-v2-{index}"),
+                args(copy),
                 600,
                 true,
             )
-            .await?;
+            .await;
+            let out = match result {
+                Ok(out) => out,
+                Err(_) if copy => {
+                    cached_media(
+                        &s,
+                        &path,
+                        "audio",
+                        "m4a",
+                        &format!("-v2-{index}"),
+                        args(false),
+                        600,
+                        true,
+                    )
+                    .await?
+                }
+                Err(error) => return Err(error.into()),
+            };
             let mut request = Request::new(Body::empty());
             *request.headers_mut() = headers.clone();
             file(out, request).await
@@ -4058,6 +4096,160 @@ mod tests {
         assert!(safe_name("../../passwd").is_none());
         assert_eq!(safe_name(".hidden"), Some(".hidden".into()));
         assert_eq!(safe_name("clip #1 + 2"), Some("clip #1 + 2".into()));
+    }
+    #[tokio::test]
+    async fn aac_audio_extraction_preserves_packets_and_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.mp4");
+        let output = dir.path().join("track.m4a");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=32x32:rate=10:duration=3",
+                "-itsoffset",
+                "1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=2",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-c:v",
+                "mpeg4",
+                "-c:a",
+                "aac",
+                "-y",
+            ])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let args = audio_extraction_args(&source, 0, true);
+        let status = std::process::Command::new(&args[0])
+            .args(&args[1..])
+            .arg("-y")
+            .arg(&output)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let packets = |path: &FsPath| {
+            let result = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(path)
+                .args([
+                    "-map", "0:a:0", "-c", "copy", "-f", "hash", "-hash", "sha256", "-",
+                ])
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            result.stdout
+        };
+        assert_eq!(packets(&source), packets(&output));
+        let starts = |path: &FsPath| {
+            let result = std::process::Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "a:0",
+                    "-show_entries",
+                    "stream=start_time",
+                    "-of",
+                    "default=nw=1:nk=1",
+                ])
+                .arg(path)
+                .output()
+                .unwrap();
+            String::from_utf8(result.stdout)
+                .unwrap()
+                .trim()
+                .parse::<f64>()
+                .unwrap()
+        };
+        assert!((starts(&source) - starts(&output)).abs() < 0.001);
+        assert_eq!(
+            media::probe_media(&source).await.unwrap().audio_tracks[0]["codec"],
+            "aac"
+        );
+    }
+    #[tokio::test]
+    async fn non_aac_audio_extraction_transcodes_with_alignment() {
+        let dir = tempfile::tempdir().unwrap();
+        for offset in ["0", "1"] {
+            let source = dir.path().join(format!("source-{offset}.mkv"));
+            let output = dir.path().join(format!("track-{offset}.m4a"));
+            let status = std::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=32x32:rate=10:duration=3",
+                    "-itsoffset",
+                    offset,
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=2",
+                    "-map",
+                    "0:v",
+                    "-map",
+                    "1:a",
+                    "-c:v",
+                    "mpeg4",
+                    "-c:a",
+                    "libopus",
+                    "-y",
+                ])
+                .arg(&source)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert_eq!(
+                media::probe_media(&source).await.unwrap().audio_tracks[0]["codec"],
+                "opus"
+            );
+            let args = audio_extraction_args(&source, 0, false);
+            assert!(args.windows(2).any(|pair| pair == ["-b:a", "192k"]));
+            let status = std::process::Command::new(&args[0])
+                .args(&args[1..])
+                .arg("-y")
+                .arg(&output)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let result = std::process::Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "a:0",
+                    "-show_entries",
+                    "stream=start_time,duration,codec_name",
+                    "-of",
+                    "json",
+                ])
+                .arg(&output)
+                .output()
+                .unwrap();
+            let info: Value = serde_json::from_slice(&result.stdout).unwrap();
+            let stream = &info["streams"][0];
+            assert_eq!(stream["codec_name"], "aac");
+            let start: f64 = stream["start_time"].as_str().unwrap().parse().unwrap();
+            let duration: f64 = stream["duration"].as_str().unwrap().parse().unwrap();
+            assert!(
+                (start - offset.parse::<f64>().unwrap()).abs() < 0.05,
+                "start={start}"
+            );
+            assert!((duration - 2.).abs() < 0.1, "duration={duration}");
+        }
     }
     #[test]
     fn config_maps_replace() {
