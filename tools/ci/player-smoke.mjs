@@ -107,6 +107,16 @@ try {
     ? ['-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=15', '-t', '8', '-c:v', 'libx265', '-x265-params', 'pools=none:frame-threads=1:log-level=error', '-threads', '1', '-pix_fmt', 'yuv420p', '-movflags', '+faststart']
     : supplied ? ['-i', supplied, '-t', '8', '-map', '0:v:0', '-c', 'copy', '-movflags', '+faststart']
     : ['-f', 'lavfi', '-i', `testsrc2=size=${original ? '1280x720:rate=60' : '320x180:rate=15'}`, '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', process.env.VICE_NATIVE_AUDIO_TEST === '1' ? '16' : continuitySmoke ? '30' : '8', '-c:v', 'libx264', '-preset', 'ultrafast', ...(original && !continuitySmoke ? ['-b:v', '45M', '-minrate', '45M', '-maxrate', '45M', '-bufsize', '90M', '-x264-params', 'nal-hrd=cbr:force-cfr=1'] : []), '-threads', '1', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart'];
+  if (process.env.VICE_SMOKE_AUDIO_MIX === '1') {
+    assert(audioSmoke, 'mixed audio smoke needs VICE_SMOKE_AUDIO=1');
+    const index = fixtureArgs.indexOf('2:a');
+    fixtureArgs.splice(index, 1, '1:a', '-map', '2:a');
+    fixtureArgs[fixtureArgs.indexOf('title=Device')] = 'title=Mix';
+    fixtureArgs[fixtureArgs.indexOf('title=Microphone')] = 'title=Device';
+    fixtureArgs.push('-metadata:s:a:2', 'title=Microphone',
+      '-metadata:s:a:0', 'handler_name=Mix', '-metadata:s:a:1', 'handler_name=Device',
+      '-metadata:s:a:2', 'handler_name=Microphone');
+  }
   const fixture = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', ...fixtureArgs, '-y', path.join(root, 'clips/smoke.mp4')], {encoding: 'utf8'});
   assert.equal(fixture.status, 0, fixture.stderr);
   if (process.env.VICE_SMOKE_AUDIO_RAPID === '1') await fs.copyFile(path.join(root, 'clips/smoke.mp4'), path.join(root, 'clips/second.mp4'));
@@ -359,6 +369,25 @@ esac
   viewerOpened=true;
   const openedAt = Date.now();
   await cdp.evaluate(`document.querySelector('.clip-card .clip-thumb').click()`);
+  if (process.env.VICE_SMOKE_AUDIO_MIX === '1') {
+    await until(() => cdp.evaluate(`document.querySelectorAll('.viewer-source-percent input:not(:disabled)').length === 2`), 'mix source controls did not become ready');
+    await cdp.evaluate(`document.querySelector('.player-volume button').click()`);
+    await until(() => cdp.evaluate(`!document.querySelector('.viewer-video').paused && !document.querySelector('.viewer-video').muted`), 'native mix did not play');
+    assert.equal(await cdp.evaluate(`window.__viceSmoke.audio.length`), 0, 'default mix must not create source graphs');
+    await cdp.evaluate(`{const v=document.querySelector('.viewer-video');v.currentTime=2;}`);
+    await until(() => cdp.evaluate(`!document.querySelector('.viewer-video').seeking && document.querySelector('.viewer-video').currentTime >= 2`), 'native mix did not continue after seeking');
+    await cdp.evaluate(`{const input=document.querySelector('.viewer-source-percent input');input.focus();Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'50');input.dispatchEvent(new Event('input',{bubbles:true}));input.blur();}`);
+    await until(() => cdp.evaluate(`window.__viceSmoke.audio.length===2 && document.querySelector('.viewer-video').muted`), 'adjusted sources did not take over', 30000);
+    await cdp.evaluate(`{const input=document.querySelector('.viewer-source-percent input');input.focus();Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'100');input.dispatchEvent(new Event('input',{bubbles:true}));input.blur();}`);
+    await until(() => cdp.evaluate(`!document.querySelector('.viewer-video').muted && window.__viceSmoke.audio.every(a=>a.paused)`), 'reset levels did not restore native mix');
+    await cdp.evaluate(`document.querySelector('.player-volume button').click()`);
+    assert(await cdp.evaluate(`document.querySelector('.viewer-video').muted`), 'master mute did not mute native mix');
+    await cdp.evaluate(`document.querySelector('.player-volume button').click()`);
+    assert(await cdp.evaluate(`!document.querySelector('.viewer-video').muted`), 'master unmute did not restore native mix');
+    await cdp.evaluate(`{const input=document.querySelector('.player-volume-range');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'0.5');input.dispatchEvent(new Event('input',{bubbles:true}));}`);
+    await until(() => cdp.evaluate(`Math.abs(document.querySelector('.viewer-video').volume-0.5)<0.001`), 'master volume did not control native mix');
+    throw new Error('AUDIO_MIX_SMOKE_PASSED');
+  }
   if (process.env.VICE_SMOKE_AUDIO_PENDING === '1') {
     await until(() => cdp.evaluate(`document.querySelectorAll('.viewer-source-percent input:not(:disabled)').length === 2`), 'audio sources did not buffer', 30000);
     await cdp.evaluate(`document.querySelector('.player-volume button').click()`);
@@ -1122,6 +1151,8 @@ esac
 } catch (error) {
   if (error.message === 'MIC_UPGRADE_SMOKE_PASSED') {
     console.log('Microphone toggle upgraded legacy capture and preserved custom tracks.');
+  } else if (error.message === 'AUDIO_MIX_SMOKE_PASSED') {
+    console.log('Native compatibility mix and independent source controls transition correctly.');
   } else if (error.message === 'AUDIO_PENDING_SMOKE_PASSED') {
     console.log('Native audio remains available until all separate sources start.');
   } else if (error.message === 'AUDIO_GUIDE_SMOKE_PASSED' || error.message === 'AUDIO_CONTINUITY_SMOKE_PASSED' || error.message === 'AUDIO_DELAY_SMOKE_PASSED' || error.message === 'AUDIO_FAILURE_SMOKE_PASSED' || error.message === 'AUDIO_RAPID_SMOKE_PASSED') {

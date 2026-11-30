@@ -12,6 +12,10 @@ export function ViewerAudioSources({clip, videoRef, active, currentTime, duratio
   clip: Clip | null; videoRef: RefObject<HTMLVideoElement | null>; active: boolean; currentTime: number; duration: number; onSeek: (time: number) => void; volume: number; muted: boolean; onReadyChange: (ready: boolean) => void; onAudioSettings: () => void; onNativeLevelChange: (level: number) => void;
 }) {
   const trackData = JSON.stringify(clip?.audio_tracks ?? []);
+  const hasMix = useMemo(() => {
+    const all: NonNullable<Clip['audio_tracks']> = JSON.parse(trackData);
+    return all.length > 2 && /^mix$/i.test(all[0].title.trim());
+  }, [trackData]);
   const tracks = useMemo(() => {
     const all: NonNullable<Clip['audio_tracks']> = JSON.parse(trackData);
     // Recordings with a compatibility mix expose that mix before their source streams.
@@ -25,11 +29,14 @@ export function ViewerAudioSources({clip, videoRef, active, currentTime, duratio
   const [nodes, setNodes] = useState<Array<{audio: HTMLAudioElement; gain: GainNode; index: number}>>([]);
   const singleLevel = tracks.length === 1 ? levels[tracks[0].index] ?? 100 : 100;
   const nativeSingle = tracks.length === 1 && singleLevel <= 100;
+  // Use the recorded compatibility mix until a source needs its own level.
+  // It avoids putting ordinary playback through a separate Web Audio graph.
+  const nativeMix = hasMix && tracks.every(track => (levels[track.index] ?? 100) === 100);
   useEffect(() => { onNativeLevelChange(nativeSingle ? singleLevel / 100 : 1); }, [nativeSingle, singleLevel, onNativeLevelChange]);
   useEffect(() => {
     const video = videoRef.current;
     if (!active || !video || !clip || !tracks.length) { setNodes([]); return; }
-    if (nativeSingle) {
+    if (nativeSingle || nativeMix) {
       setNodes([]);
       onReadyChange(false);
       setStatus('ready');
@@ -181,7 +188,7 @@ export function ViewerAudioSources({clip, videoRef, active, currentTime, duratio
       entries.forEach(({audio}) => { audio.removeEventListener('canplay', sourceCanPlay); audio.removeEventListener('seeked', sourceCanPlay); audio.removeEventListener('waiting', sourceWaiting); audio.removeEventListener('playing', sourcePlaying); audio.removeEventListener('pause', sourcePaused); audio.removeEventListener('error', fail); audio.pause(); audio.removeAttribute('src'); audio.load(); });
       void context.close();
     };
-  }, [active, clip?.slug, clip?.video_url, tracks, videoRef, onReadyChange, nativeSingle]);
+  }, [active, clip?.slug, clip?.video_url, tracks, videoRef, onReadyChange, nativeSingle, nativeMix]);
   useEffect(() => {
     nodes.forEach(({gain, index}) => { gain.gain.value = (muted ? 0 : volume) * (levels[index] ?? 100) / 100; });
   }, [nodes, levels, volume, muted]);
