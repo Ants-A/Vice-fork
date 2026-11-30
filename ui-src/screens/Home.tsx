@@ -118,7 +118,7 @@ export function Home() {
     const recording = config?.recording;
     const tracks = Array.isArray(recording?.audio_tracks) ? recording.audio_tracks.map(String) : [];
     const backend = recording?.backend === 'auto' ? status.backend : String(recording?.backend ?? 'auto');
-    const upgrade = microphoneTrackUpgrade(enabled, captureMic, tracks, String(recording?.gsr_audio_source ?? 'default_output'), backend);
+    const upgrade = microphoneTrackUpgrade(enabled, captureMic, tracks, String(recording?.gsr_audio_source ?? 'default_output'), backend, String(recording?.microphone_source ?? 'default_input'), Boolean(recording?.audio_tracks_mix_first));
     return toggle(
       'mic',
       {recording: {capture_microphone: enabled, ...(strategy ? {wf_microphone_strategy: strategy} : {}), ...upgrade}},

@@ -26,3 +26,10 @@ test('enabling while desktop capture is off retains its source for later', () =>
   assert.deepEqual(upgraded.audio_tracks, ['device:speakers.monitor']);
   assert.equal(upgraded.audio_tracks_mix_first, true);
 });
+
+test('microphone is separated from legacy and custom source groups', () => {
+  assert.deepEqual(microphoneTrackUpgrade(true, false, [], 'default_output|default_input', 'gsr'), {audio_tracks: ['default_output'], audio_tracks_mix_first: true});
+  assert.deepEqual(microphoneTrackUpgrade(true, false, [], 'default_input', 'gsr'), {audio_tracks: ['default_input'], audio_tracks_mix_first: true});
+  assert.deepEqual(microphoneTrackUpgrade(true, false, ['app:game|device:mic', 'app:chat'], '', 'gsr', 'device:mic', false), {audio_tracks: ['app:game', 'app:chat', 'device:mic'], audio_tracks_mix_first: false});
+  assert.deepEqual(microphoneTrackUpgrade(true, false, ['default_output|default_input', 'default_input'], '', 'gsr', 'default_input', true), {audio_tracks: ['default_output', 'default_input'], audio_tracks_mix_first: true});
+});

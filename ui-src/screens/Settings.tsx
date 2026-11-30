@@ -272,7 +272,7 @@ export function Settings() {
 
   const setMic = async (enabled: boolean, strategy?: string) => {
     const backend = draft.backend === 'auto' ? status.backend : draft.backend;
-    const upgrade = microphoneTrackUpgrade(enabled, draft.captureMic, draft.audioTracks, draft.desktopSource, backend);
+    const upgrade = microphoneTrackUpgrade(enabled, draft.captureMic, draft.audioTracks, draft.desktopSource, backend, draft.micSource, draft.mixFirstTrack);
     const saved = await persistNow(
       {recording: {capture_microphone: enabled, ...(strategy ? {wf_microphone_strategy: strategy} : {}), ...upgrade}},
       () =>
