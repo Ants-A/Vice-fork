@@ -260,7 +260,7 @@ pub async fn probe_media(path: &Path) -> Result<MediaInfo> {
     let audio_tracks: Vec<Value>=streams.iter().filter(|s|s["codec_type"]=="audio").enumerate().map(|(index,s)| {
         let tags=tags(&s["tags"]);
         json!({"index":index,"codec":s["codec_name"].as_str().unwrap_or(""),"title":tags.get("title").or_else(|| tags.get("handler_name")).map(|s|s.chars().take(200).collect::<String>()).unwrap_or_default(),
-            "language":tags.get("language").map(|s|s.chars().take(32).collect::<String>()).unwrap_or_default(),"channels":s["channels"].as_u64().unwrap_or(0)})
+            "language":tags.get("language").map(|s|s.chars().take(32).collect::<String>()).unwrap_or_default(),"channels":s["channels"].as_u64().unwrap_or(0),"default":s["disposition"]["default"].as_i64()==Some(1)})
     }).collect();
     Ok(MediaInfo {
         width: video["width"].as_u64().unwrap_or(0) as u32,

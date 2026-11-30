@@ -70,6 +70,47 @@ async fn regular_and_fragmented_mp4_have_real_duration() -> Result<()> {
     Ok(())
 }
 #[tokio::test]
+async fn probe_reports_the_default_audio_track() -> Result<()> {
+    if !available() {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let source = tmp.path().join("source.mp4");
+    let target = tmp.path().join("nondefault.mp4");
+    make_video(&source, false).await?;
+    let args = vec![
+        "ffmpeg".into(),
+        "-v".into(),
+        "error".into(),
+        "-i".into(),
+        source.to_string_lossy().into_owned(),
+        "-map".into(),
+        "0:v".into(),
+        "-map".into(),
+        "0:a".into(),
+        "-map".into(),
+        "0:a".into(),
+        "-c".into(),
+        "copy".into(),
+        "-disposition:a:0".into(),
+        "0".into(),
+        "-disposition:a:1".into(),
+        "default".into(),
+        "-y".into(),
+        target.to_string_lossy().into_owned(),
+    ];
+    let output = media::run_command(&args, 30.0).await?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let info = media::probe_media(&target).await?;
+    assert_eq!(info.audio_tracks[0]["default"], false);
+    assert_eq!(info.audio_tracks[1]["default"], true);
+    Ok(())
+}
+#[tokio::test]
 async fn playlist_tags_survive_remux_and_preserve_timestamp() -> Result<()> {
     if !available() {
         return Ok(());

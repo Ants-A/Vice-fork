@@ -44,6 +44,8 @@ pub struct AppState {
     pub playlists: Mutex<PlaylistStore>,
     pub files: RwLock<BTreeMap<String, PathBuf>>,
     pub images: RwLock<BTreeMap<String, PathBuf>>,
+    // Whether the current index for each library came from a complete scan.
+    library_scan_valid: std::sync::Mutex<(bool, bool)>,
     pub tokens: Mutex<Value>,
     pub views: Mutex<Value>,
     pub app_state: Mutex<Value>,
@@ -174,6 +176,7 @@ fn html(s: &str) -> String {
 fn scan(dir: &FsPath, extensions: &[&str]) -> BTreeMap<String, PathBuf> {
     scan_indexed(dir, extensions).0
 }
+#[cfg(test)]
 fn scan_indexed(
     dir: &FsPath,
     extensions: &[&str],
@@ -264,14 +267,21 @@ impl AppState {
         let (events, _) = broadcast::channel(256);
         let (shutdown, _) = watch::channel(false);
         let port = cfg.sharing.port;
-        let (mut files, mut identities) = scan_indexed(
+        let clips_scan = scan_indexed_until(
             &runtime::resolve_path(&cfg.output.directory),
             &["mp4", "mkv", "mov", "webm"],
+            true,
+            || false,
         );
-        let (mut images, mut image_identities) = scan_indexed(
+        let images_scan = scan_indexed_until(
             &runtime::resolve_path(&cfg.output.image_directory),
             &["png", "jpg", "jpeg"],
+            true,
+            || false,
         );
+        let scan_valid = (clips_scan.is_some(), images_scan.is_some());
+        let (mut files, mut identities) = clips_scan.unwrap_or_default();
+        let (mut images, mut image_identities) = images_scan.unwrap_or_default();
         let managed_names: crate::media_names::Names =
             serde_json::from_value(read_json(&data_dir().join("media_names.json"), json!({})))
                 .unwrap_or_default();
@@ -305,6 +315,7 @@ impl AppState {
             playlists: Mutex::new(PlaylistStore::new(data_dir().join("playlists.json"))),
             files: RwLock::new(files),
             images: RwLock::new(images),
+            library_scan_valid: std::sync::Mutex::new(scan_valid),
             identities: RwLock::new(identities),
             tag_cache: Mutex::new(tags),
             metadata_dirty: std::sync::atomic::AtomicBool::new(false),
@@ -376,37 +387,50 @@ impl AppState {
             runtime::resolve_path(&cfg.output.image_directory),
         );
         let scanning_state = self.clone();
-        let Ok(Some(((files, mut identities), (images, image_identities)))) =
-            tokio::task::spawn_blocking(move || {
-                let stop = || interrupt_for_video && scanning_state.video_busy();
-                let (mut files, mut identities) =
-                    scan_indexed_until(&directories.0, &["mp4", "mkv", "mov", "webm"], true, stop)?;
-                let (mut images, mut image_ids) =
-                    scan_indexed_until(&directories.1, &["png", "jpg", "jpeg"], false, stop)?;
-                if stop() { return None; }
+        let Ok(Some(scan)) = tokio::task::spawn_blocking(move || {
+            let stop = || interrupt_for_video && scanning_state.video_busy();
+            let mut clips =
+                scan_indexed_until(&directories.0, &["mp4", "mkv", "mov", "webm"], true, stop);
+            let mut images =
+                scan_indexed_until(&directories.1, &["png", "jpg", "jpeg"], true, stop);
+            if stop() {
+                return None;
+            }
+            if let Some((files, identities)) = &mut clips {
                 if !crate::media_names::apply_until(
                     &managed,
                     &directories.0,
                     false,
-                    &mut files,
-                    &mut identities,
+                    files,
+                    identities,
                     stop,
-                ) { return None; }
-                if !crate::media_names::apply_until(
-                    &managed,
-                    &directories.1,
-                    true,
-                    &mut images,
-                    &mut image_ids,
-                    stop,
-                ) { return None; }
+                ) {
+                    return None;
+                }
                 if let Some(active) = active_session {
                     files.retain(|_, path| path != &active);
                     identities.remove(&active);
                 }
-                if stop() { None } else { Some(((files, identities), (images, image_ids))) }
-            })
-            .await else { return 0; };
+            }
+            if let Some((images, identities)) = &mut images
+                && !crate::media_names::apply_until(
+                    &managed,
+                    &directories.1,
+                    true,
+                    images,
+                    identities,
+                    stop,
+                )
+            {
+                return None;
+            }
+            if stop() { None } else { Some((clips, images)) }
+        })
+        .await
+        else {
+            return 0;
+        };
+        let (clips_scan, images_scan) = scan;
         if self.clip_writing.load(std::sync::atomic::Ordering::Acquire) {
             return 0;
         }
@@ -414,15 +438,29 @@ impl AppState {
             Ok(recorder) => recorder.session_output_path(),
             Err(_) => return 0,
         };
-        let mut files = files;
-        if let Some(active) = active_session {
+        let valid = (clips_scan.is_some(), images_scan.is_some());
+        let old_files = self.files.read().await.clone();
+        let old_images = self.images.read().await.clone();
+        let previous = self.identities.read().await.clone();
+        let preserve = |paths: &BTreeMap<String, PathBuf>| {
+            paths
+                .values()
+                .filter_map(|path| previous.get(path).map(|id| (path.clone(), *id)))
+                .collect::<HashMap<_, _>>()
+        };
+        let (mut files, mut identities) =
+            clips_scan.unwrap_or_else(|| (old_files.clone(), preserve(&old_files)));
+        let (images, image_identities) =
+            images_scan.unwrap_or_else(|| (old_images.clone(), preserve(&old_images)));
+        if valid.0
+            && let Some(active) = active_session
+        {
             files.retain(|_, path| path != &active);
             identities.remove(&active);
         }
         identities.extend(image_identities);
         // A portable metadata edit replaces the file while preserving its date.
         // Drop cached probes when its inode changes, even if size and date match.
-        let previous = self.identities.read().await.clone();
         let mut changed = HashSet::new();
         for (path, identity) in &identities {
             if previous.get(path).is_some_and(|old| old != identity) {
@@ -431,15 +469,18 @@ impl AppState {
             }
         }
         let changed_clips = files.values().any(|path| changed.contains(path));
-        let changed_images: Vec<_> = images.iter()
+        let changed_images: Vec<_> = images
+            .iter()
             .filter(|(_, path)| changed.contains(*path))
-            .map(|(slug, path)| (slug.clone(), path.clone())).collect();
+            .map(|(slug, path)| (slug.clone(), path.clone()))
+            .collect();
         let mut old = self.files.write().await;
         let added = files.keys().filter(|s| !old.contains_key(*s)).count();
         *old = files;
         drop(old);
         *self.images.write().await = images;
         *self.identities.write().await = identities;
+        *self.library_scan_valid.lock().unwrap() = valid;
         let mut tokens = self.tokens.lock().await;
         for slug in self.files.read().await.keys() {
             if tokens.get(slug).is_none() {
@@ -448,7 +489,9 @@ impl AppState {
         }
         let _ = write_json(&data_dir().join("share_tokens.json"), &tokens);
         drop(tokens);
-        if changed_clips { self.queue_metadata(); }
+        if changed_clips {
+            self.queue_metadata();
+        }
         for (slug, path) in changed_images {
             self.emit(json!({"type":"image_saved", "image":self.image_json(&slug, &path).await}));
         }
@@ -494,10 +537,13 @@ impl AppState {
             store.restore_from_metadata(&entries)?;
         }
         store.loaded_from_disk = true;
+        let (complete_clips, complete_images) = *self.library_scan_valid.lock().unwrap();
         store.backfill(
             &slugs,
             &crate::playlists::build_tag_index(&custom),
             cfg.output.auto_playlist_by_game,
+            complete_clips,
+            complete_images,
         )?;
         self.emit(json!({"type":"playlists_changed","playlists":store.list_playlists()}));
         drop(store);
@@ -513,7 +559,7 @@ impl AppState {
             .lock()
             .await
             .get(path)
-            .filter(|(size, mtime, value)| *size == identity.size && *mtime == identity.mtime_ns && (value["tags"].is_object() || value["unreadable"] == true))
+            .filter(|(size, mtime, value)| *size == identity.size && *mtime == identity.mtime_ns && (value["tags"].is_object() || value["unreadable"] == true) && !missing_mix_disposition(value))
             .map(|(_, _, v)| v.clone())
     }
     pub async fn flush_metadata(&self, force: bool) {
@@ -1108,6 +1154,18 @@ impl AppState {
         }
     }
 }
+// Old cache entries lack track dispositions. Refresh only compatibility mixes,
+// while still serving the other cached details during background hydration.
+fn missing_mix_disposition(meta: &Value) -> bool {
+    let Some(tracks) = meta["audio_tracks"].as_array() else {
+        return false;
+    };
+    tracks.len() > 2
+        && tracks[0]["title"]
+            .as_str()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("mix"))
+        && !tracks[0]["default"].is_boolean()
+}
 #[allow(clippy::too_many_arguments)]
 fn clip_record(
     slug: &str,
@@ -1129,7 +1187,7 @@ fn clip_record(
     json!({"slug":slug,"name":path.file_name().unwrap_or_default().to_string_lossy(),"size":size,"created_at":stamp,
         "game":game,"views":views,"keys":keys_dir.join(format!("{slug}.json")).exists(),
         "favorite":if meta.is_null() || meta.get("tags").is_none() { Value::Null } else { json!(meta["tags"]["vice_favorite"].as_str() == Some("1")) },
-        "metadata_pending":(meta["duration"].is_null() || !meta["tags"].is_object())&&meta["unreadable"]!=true,"duration":meta.get("duration"),"width":meta.get("width"),"height":meta.get("height"),"vcodec":meta.get("vcodec"),
+        "metadata_pending":(meta["duration"].is_null() || !meta["tags"].is_object() || missing_mix_disposition(meta))&&meta["unreadable"]!=true,"duration":meta.get("duration"),"width":meta.get("width"),"height":meta.get("height"),"vcodec":meta.get("vcodec"),
         "audio_tracks":meta.get("audio_tracks").cloned().unwrap_or(json!([])),"unreadable":meta["unreadable"].as_bool().unwrap_or(false),"unreadable_reason":meta["unreadable_reason"].as_str().unwrap_or(""),
         "share_url":format!("{base}/c/{token}"),"share_is_public":public,"video_url":format!("/v/{}?v={size}-{mtime}",enc(slug)),"thumb_url":format!("/t/{}?v={size}-{mtime}",enc(slug))})
 }
@@ -4396,6 +4454,125 @@ mod tests {
         );
     }
     #[tokio::test]
+    async fn recovery_prunes_only_libraries_with_complete_startup_scans() {
+        for (clips_available, images_available) in
+            [(false, true), (true, false), (true, true), (false, false)]
+        {
+            let root = tempfile::tempdir().unwrap();
+            let clips = root.path().join("clips");
+            let images = root.path().join("images");
+            if clips_available {
+                std::fs::create_dir(&clips).unwrap();
+            }
+            if images_available {
+                std::fs::create_dir(&images).unwrap();
+            }
+            let mut cfg = Config::default();
+            cfg.output.directory = clips.to_string_lossy().into_owned();
+            cfg.output.image_directory = images.to_string_lossy().into_owned();
+            cfg.output.auto_playlist_by_game = false;
+            let state = AppState::new(cfg);
+            let mut store = PlaylistStore::new(root.path().join("playlists.json"));
+            let playlist = store.create_custom("Saved", "", "", "").unwrap();
+            let id = playlist["id"].as_str().unwrap();
+            store.add_clip(id, "clip").unwrap();
+            store.add_clip(id, "img:picture").unwrap();
+            *state.playlists.lock().await = store;
+            // Startup calls rescan before recovery; a missing library must not
+            // invalidate the independently successful scan of the other one.
+            state.rescan().await;
+            state.recover_library().await.unwrap();
+            let store = state.playlists.lock().await;
+            let members = store.get(id).unwrap()["clip_slugs"].as_array().unwrap();
+            assert_eq!(members.contains(&json!("clip")), !clips_available);
+            assert_eq!(members.contains(&json!("img:picture")), !images_available);
+        }
+    }
+    #[tokio::test]
+    async fn rescan_updates_available_library_when_other_is_unavailable() {
+        for clips_available in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let clips = root.path().join("clips");
+            let images = root.path().join("images");
+            let available = if clips_available { &clips } else { &images };
+            std::fs::create_dir(available).unwrap();
+            let mut cfg = Config::default();
+            cfg.output.directory = clips.to_string_lossy().into_owned();
+            cfg.output.image_directory = images.to_string_lossy().into_owned();
+            let state = AppState::new(cfg);
+            std::fs::write(
+                available.join(if clips_available {
+                    "new.mp4"
+                } else {
+                    "new.png"
+                }),
+                b"fixture",
+            )
+            .unwrap();
+            state.rescan().await;
+            if clips_available {
+                assert!(state.files.read().await.contains_key("new"));
+            } else {
+                assert!(state.images.read().await.contains_key("new"));
+            }
+            assert_eq!(
+                *state.library_scan_valid.lock().unwrap(),
+                (clips_available, !clips_available)
+            );
+        }
+    }
+    #[tokio::test]
+    async fn rescan_retains_unavailable_library_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let clips = root.path().join("clips");
+        let images = root.path().join("images");
+        std::fs::create_dir(&clips).unwrap();
+        std::fs::create_dir(&images).unwrap();
+        let clip = clips.join("old.mp4");
+        std::fs::write(&clip, b"fixture").unwrap();
+        let mut cfg = Config::default();
+        cfg.output.directory = clips.to_string_lossy().into_owned();
+        cfg.output.image_directory = images.to_string_lossy().into_owned();
+        let state = AppState::new(cfg);
+        let original = *state.identities.read().await.get(&clip).unwrap();
+        std::fs::remove_dir_all(&clips).unwrap();
+        std::fs::write(images.join("new.png"), b"image").unwrap();
+        state.rescan().await;
+        assert_eq!(state.files.read().await.get("old"), Some(&clip));
+        assert_eq!(state.identities.read().await.get(&clip), Some(&original));
+        assert!(state.images.read().await.contains_key("new"));
+        assert_eq!(*state.library_scan_valid.lock().unwrap(), (false, true));
+    }
+    #[tokio::test]
+    async fn recovery_prunes_after_an_unavailable_library_returns_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let clips = root.path().join("clips");
+        let images = root.path().join("images");
+        std::fs::create_dir(&images).unwrap();
+        let mut cfg = Config::default();
+        cfg.output.directory = clips.to_string_lossy().into_owned();
+        cfg.output.image_directory = images.to_string_lossy().into_owned();
+        cfg.output.auto_playlist_by_game = false;
+        let state = AppState::new(cfg);
+        let mut store = PlaylistStore::new(root.path().join("playlists.json"));
+        let playlist = store.create_custom("Saved", "", "", "").unwrap();
+        let id = playlist["id"].as_str().unwrap();
+        store.add_clip(id, "clip").unwrap();
+        *state.playlists.lock().await = store;
+        state.recover_library().await.unwrap();
+        assert_eq!(
+            state.playlists.lock().await.get(id).unwrap()["clip_slugs"],
+            json!(["clip"])
+        );
+        std::fs::create_dir(&clips).unwrap();
+        state.rescan().await;
+        state.recover_library().await.unwrap();
+        assert_eq!(
+            state.playlists.lock().await.get(id).unwrap()["clip_slugs"],
+            json!([])
+        );
+    }
+    #[tokio::test]
     async fn recovery_waits_for_in_progress_library_edit_before_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::new(Config::default());
@@ -4427,6 +4604,32 @@ mod tests {
             state.playlists.lock().await.game_for("new-clip").as_deref(),
             Some("Game")
         );
+    }
+    #[test]
+    fn legacy_mix_cache_requires_disposition_refresh() {
+        let legacy = json!({"audio_tracks":[{"title":"Mix"},{"title":"Device"},{"title":"Mic"}]});
+        assert!(missing_mix_disposition(&legacy));
+        let mut current = legacy.clone();
+        current["audio_tracks"][0]["default"] = json!(false);
+        assert!(!missing_mix_disposition(&current));
+        current["audio_tracks"][0]["default"] = json!(true);
+        assert!(!missing_mix_disposition(&current));
+        assert!(!missing_mix_disposition(&json!({"audio_tracks":[{"title":"Device"}]})));
+    }
+    #[tokio::test]
+    async fn stale_mix_cache_is_reprobed_but_other_metadata_stays_warm() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mp4");
+        std::fs::write(&path, b"fixture").unwrap();
+        let identity = media::FileIdentity::read(&path).unwrap();
+        let state = AppState::new(Config::default());
+        state.identities.write().await.insert(path.clone(), identity);
+        let mut old = json!({"tags":{},"duration":1,"audio_tracks":[{"title":"Mix"},{"title":"Device"},{"title":"Mic"}]});
+        state.metadata.lock().await.insert(path.clone(), (identity.size, identity.mtime_ns, old.clone()));
+        assert!(state.cached_meta(&path).await.is_none());
+        old["audio_tracks"][0]["default"] = json!(true);
+        state.metadata.lock().await.insert(path.clone(), (identity.size, identity.mtime_ns, old));
+        assert!(state.cached_meta(&path).await.is_some());
     }
     #[test]
     fn malformed_state_shapes_fall_back() {

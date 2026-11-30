@@ -12,9 +12,9 @@ export function ViewerAudioSources({clip, videoRef, active, currentTime, duratio
   clip: Clip | null; videoRef: RefObject<HTMLVideoElement | null>; active: boolean; currentTime: number; duration: number; onSeek: (time: number) => void; volume: number; muted: boolean; onReadyChange: (ready: boolean) => void; onAudioSettings: () => void; onNativeLevelChange: (level: number) => void;
 }) {
   const trackData = JSON.stringify(clip?.audio_tracks ?? []);
-  const hasMix = useMemo(() => {
+  const hasDefaultMix = useMemo(() => {
     const all: NonNullable<Clip['audio_tracks']> = JSON.parse(trackData);
-    return all.length > 2 && /^mix$/i.test(all[0].title.trim());
+    return all.length > 2 && /^mix$/i.test(all[0].title.trim()) && all[0].default === true;
   }, [trackData]);
   const tracks = useMemo(() => {
     const all: NonNullable<Clip['audio_tracks']> = JSON.parse(trackData);
@@ -31,7 +31,7 @@ export function ViewerAudioSources({clip, videoRef, active, currentTime, duratio
   const nativeSingle = tracks.length === 1 && singleLevel <= 100;
   // Use the recorded compatibility mix until a source needs its own level.
   // It avoids putting ordinary playback through a separate Web Audio graph.
-  const nativeMix = hasMix && tracks.every(track => (levels[track.index] ?? 100) === 100);
+  const nativeMix = hasDefaultMix && tracks.every(track => (levels[track.index] ?? 100) === 100);
   useEffect(() => { onNativeLevelChange(nativeSingle ? singleLevel / 100 : 1); }, [nativeSingle, singleLevel, onNativeLevelChange]);
   useEffect(() => {
     const video = videoRef.current;

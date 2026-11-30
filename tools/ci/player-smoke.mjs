@@ -116,6 +116,9 @@ try {
     fixtureArgs.push('-metadata:s:a:2', 'title=Microphone',
       '-metadata:s:a:0', 'handler_name=Mix', '-metadata:s:a:1', 'handler_name=Device',
       '-metadata:s:a:2', 'handler_name=Microphone');
+    if (process.env.VICE_SMOKE_MIX_NONDEFAULT === '1') {
+      fixtureArgs.push('-disposition:a:0', '0', '-disposition:a:1', 'default');
+    }
   }
   const fixture = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', ...fixtureArgs, '-y', path.join(root, 'clips/smoke.mp4')], {encoding: 'utf8'});
   assert.equal(fixture.status, 0, fixture.stderr);
@@ -370,6 +373,10 @@ esac
   const openedAt = Date.now();
   await cdp.evaluate(`document.querySelector('.clip-card .clip-thumb').click()`);
   if (process.env.VICE_SMOKE_AUDIO_MIX === '1') {
+    if (process.env.VICE_SMOKE_MIX_NONDEFAULT === '1') {
+      await until(() => cdp.evaluate(`window.__viceSmoke.audio.length===2 && document.querySelectorAll('.viewer-source-percent input:not(:disabled)').length===2`), 'non-default Mix must use independent sources', 30000);
+      throw new Error('AUDIO_MIX_NONDEFAULT_SMOKE_PASSED');
+    }
     await until(() => cdp.evaluate(`document.querySelectorAll('.viewer-source-percent input:not(:disabled)').length === 2`), 'mix source controls did not become ready');
     await cdp.evaluate(`document.querySelector('.player-volume button').click()`);
     await until(() => cdp.evaluate(`!document.querySelector('.viewer-video').paused && !document.querySelector('.viewer-video').muted`), 'native mix did not play');
@@ -1151,6 +1158,8 @@ esac
 } catch (error) {
   if (error.message === 'MIC_UPGRADE_SMOKE_PASSED') {
     console.log('Microphone toggle upgraded legacy capture and preserved custom tracks.');
+  } else if (error.message === 'AUDIO_MIX_NONDEFAULT_SMOKE_PASSED') {
+    console.log('Non-default Mix uses independent sources.');
   } else if (error.message === 'AUDIO_MIX_SMOKE_PASSED') {
     console.log('Native compatibility mix and independent source controls transition correctly.');
   } else if (error.message === 'AUDIO_PENDING_SMOKE_PASSED') {

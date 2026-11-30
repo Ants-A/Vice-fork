@@ -326,7 +326,8 @@ impl PlaylistStore {
     }
     pub fn add_clip(&mut self, pid: &str, slug: &str) -> Result<Value> {
         let i = self.index(pid)?;
-        let cleared = self.dismissed_members
+        let cleared = self
+            .dismissed_members
             .remove(&(pid.to_owned(), slug.to_owned()));
         let mut s = slugs(&self.playlists[i]);
         let mut changed = cleared;
@@ -538,13 +539,22 @@ impl PlaylistStore {
         existing: &HashSet<String>,
         index: &HashMap<String, String>,
         seed_auto: bool,
+        complete_clips: bool,
+        complete_images: bool,
     ) -> Result<bool> {
         let mut changed = false;
         for p in &mut self.playlists {
             let old = slugs(p);
             let ss: Vec<_> = old
                 .iter()
-                .filter(|s| existing.contains(*s))
+                .filter(|s| {
+                    existing.contains(*s)
+                        || if s.starts_with("img:") {
+                            !complete_images
+                        } else {
+                            !complete_clips
+                        }
+                })
                 .cloned()
                 .collect();
             changed |= ss.len() != old.len();
@@ -666,7 +676,7 @@ mod tests {
         .into_iter()
         .map(str::to_owned)
         .collect();
-        s.backfill(&existing, &index, true).unwrap();
+        s.backfill(&existing, &index, true, true, true).unwrap();
         assert_eq!(s.game_for(clip).as_deref(), Some("Cyberpunk 2077"));
         assert_eq!(s.game_for(other).as_deref(), Some("Other game"));
         assert_eq!(s.game_for("Unknown-Game_1784199905873"), None);
@@ -676,10 +686,10 @@ mod tests {
         );
         s.remove_clip("auto:cyberpunk-2077", clip).unwrap();
         let mut s = PlaylistStore::new(s.path.clone());
-        s.backfill(&existing, &index, true).unwrap();
+        s.backfill(&existing, &index, true, true, true).unwrap();
         assert_eq!(s.game_for(clip), None);
         s.delete("auto:cyberpunk-2077").unwrap();
-        s.backfill(&existing, &index, true).unwrap();
+        s.backfill(&existing, &index, true, true, true).unwrap();
         assert_eq!(s.game_for(clip), None);
         let _ = std::fs::remove_file(s.path);
     }
