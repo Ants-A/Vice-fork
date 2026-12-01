@@ -856,6 +856,15 @@ kbd {
 }
 .trim-waveform rect { stroke: #000; stroke-width: .5px; vector-effect: non-scaling-stroke; }
 
+.trim-excluded {
+  position: absolute;
+  height: 28px;
+  background: rgba(0, 0, 0, .7);
+  pointer-events: none;
+}
+.trim-excluded-start { left: 0; border-radius: 6px 0 0 6px; }
+.trim-excluded-end { border-radius: 0 6px 6px 0; }
+
 .trim-hl {
   position: absolute;
   top: 50%;

@@ -496,6 +496,8 @@ export function TrimModal({
                 title={h.label}
               />
             ))}
+            <div className="trim-excluded trim-excluded-start" style={{width: `${startPct}%`}} />
+            <div className="trim-excluded trim-excluded-end" style={{left: `${endPct}%`, width: `${100 - endPct}%`}} />
             <div className="trim-playhead" style={{left: `${pct(playhead)}%`}} />
             <button
               type="button"
