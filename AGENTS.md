@@ -2,7 +2,7 @@
 
 - For each new feature, create a feature branch before implementation. Ask the user for permission before merging the completed branch into `main`. After merging, delete the feature branch.
 - Run `./install.sh` after completing work to update the user’s installation.
-- Commit each completed workpiece. Inspect the working tree first and keep unrelated user changes out of commits.
+- Commit each completed workpiece. Inspect the working tree first and keep unrelated user changes out of commits. Push completed changes to their branch; do not merge into `main` without the user's permission.
 - Use subagents when available to delegate independent work or review, and coordinate their changes.
 - Use Bun instead of npm for JavaScript dependency installation and project scripts. Install dependencies with `bun install --frozen-lockfile`.
 - `rust-src/` contains the runtime, `ui-src/` contains the interface, and `legacy/python/` is a migration reference, not the current runtime.
