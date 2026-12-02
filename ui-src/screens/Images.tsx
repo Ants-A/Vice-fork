@@ -1,4 +1,4 @@
-import {useFavorites} from '../lib/favorites';
+import {filterFavorites} from '../lib/favoriteFilter';
 import {useStore} from '../state/store';
 import {useImageActions} from '../state/imageActions';
 import {t} from '../lib/i18n';
@@ -11,9 +11,8 @@ import {ImageCard} from '../components/ImageCard';
  */
 export function Images() {
   const {state, visibleImages: allVisibleImages} = useStore();
-  const favorites = useFavorites();
   const favoriteView = state.view === 'favorite-images';
-  const visibleImages = favoriteView ? allVisibleImages.filter(image => favorites.images.includes(image.slug)) : allVisibleImages;
+  const visibleImages = filterFavorites(allVisibleImages, favoriteView);
   const {searchQuery, config} = state;
 
   const {actions, overlays} = useImageActions(favoriteView ? visibleImages : undefined);

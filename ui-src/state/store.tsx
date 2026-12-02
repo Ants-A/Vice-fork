@@ -1,4 +1,5 @@
 import {applyPlaylistGames} from '../lib/playlistGames';
+import {clearListError, listErrorMessage, loadInitialState, retryFailedLists, type ListKind} from '../lib/startup';
 import {ListSnapshots, retainUnchanged} from '../lib/listSnapshots';
 import {PendingDeletes} from '../lib/pendingDeletes';
 import {stopHoverPreview} from '../lib/hoverPreview';
@@ -59,6 +60,7 @@ export type BannerId = 'recorder' | 'cpu' | 'codec-gpu' | 'codec-h264';
 interface State {
   ready: boolean;
   loadError: string | null;
+  listErrors: Partial<Record<ListKind, string>>;
   config: Config | null;
   clips: Clip[];
   images: Image[];
@@ -106,6 +108,7 @@ const INITIAL_STATUS: Status = {
 const initialState: State = {
   ready: false,
   loadError: null,
+  listErrors: {},
   config: null,
   clips: [],
   images: [],
@@ -138,6 +141,8 @@ type Action =
       status: Status;
     }
   | {type: 'loadFailed'; error: string}
+  | {type: 'listFailed'; kind: ListKind; error: string}
+  | {type: 'listRecovered'; kind: ListKind}
   | {type: 'ws'; msg: WsMessage}
   | {type: 'setView'; view: ViewName; playlistId?: string | null; settingsTarget?: 'audio'}
   | {type: 'setSearch'; query: string}
@@ -198,6 +203,13 @@ function reduceState(state: State, action: Action): State {
       // what went wrong, which is the failure mode #156 was about.
       return {...state, ready: true, loadError: action.error};
 
+    case 'listFailed':
+      return {...state, listErrors: {...state.listErrors, [action.kind]: action.error}};
+    case 'listRecovered': {
+      const listErrors = clearListError(state.listErrors, action.kind);
+      return listErrors === state.listErrors ? state : {...state, listErrors};
+    }
+
     case 'setView':
       return {
         ...state,
@@ -235,14 +247,15 @@ function reduceState(state: State, action: Action): State {
     case 'setClips':
       {
         const clips = retainUnchanged(state.clips, action.clips);
-        return clips === state.clips ? state : {...state, clips};
+        const next = reduceState(state, {type: 'listRecovered', kind: 'clips'});
+        return clips === state.clips ? next : {...next, clips};
       }
 
     case 'setImages':
-      return {...state, images: action.images};
+      return {...reduceState(state, {type: 'listRecovered', kind: 'images'}), images: action.images};
 
     case 'setPlaylists':
-      return {...state, playlists: action.playlists, playlistsKnown: true};
+      return {...reduceState(state, {type: 'listRecovered', kind: 'playlists'}), playlists: action.playlists, playlistsKnown: true};
 
     case 'libraryReloaded':
       return {
@@ -524,11 +537,12 @@ export function StoreProvider({children}: {children: ReactNode}) {
   const [pendingDeletes, setPendingDeletes] = useState<ReadonlySet<string>>(new Set());
   const deletions = useRef<PendingDeletes | null>(null);
   if (!deletions.current) deletions.current = new PendingDeletes(setPendingDeletes);
-  const visibleState = useMemo(() => pendingDeletes.size ? {
+  const visibleState = useMemo(() => ({
     ...state,
-    clips: state.clips.filter(clip => !pendingDeletes.has(`clip:${clip.slug}`)),
-    images: state.images.filter(image => !pendingDeletes.has(`image:${image.slug}`)),
-  } : state, [state, pendingDeletes]);
+    loadError: state.loadError || listErrorMessage(state.listErrors),
+    clips: pendingDeletes.size ? state.clips.filter(clip => !pendingDeletes.has(`clip:${clip.slug}`)) : state.clips,
+    images: pendingDeletes.size ? state.images.filter(image => !pendingDeletes.has(`image:${image.slug}`)) : state.images,
+  }), [state, pendingDeletes]);
 
 
   const clipSnapshots = useRef(new ListSnapshots<Clip>());
@@ -553,24 +567,53 @@ export function StoreProvider({children}: {children: ReactNode}) {
   // First load. Everything the shell needs before it can show a screen.
   useEffect(() => {
     let cancelled = false;
-    void (async () => {
-      try {
-        const [config, clips, images, playlists, status] = await Promise.all([
-          api.getConfig(),
-          loadClips(),
-          loadImages(),
-          loadPlaylists(),
-          api.status(),
-        ]);
-        if (!cancelled) dispatch({type: 'loaded', config, clips, images, playlists, status});
-      } catch (err) {
-        if (!cancelled) dispatch({type: 'loadFailed', error: (err as Error).message});
-      }
-    })();
+    void loadInitialState({
+      config: api.getConfig, status: api.status,
+      clips: loadClips, images: loadImages, playlists: loadPlaylists,
+      onReady: (config, status) => {
+        if (!cancelled) dispatch({type: 'loaded', config, status, clips: null, images: null, playlists: null});
+      },
+      onList: (kind, list) => {
+        if (cancelled) return;
+        if (kind === 'clips') dispatch({type: 'setClips', clips: list as Clip[]});
+        else if (kind === 'images') dispatch({type: 'setImages', images: list as Image[]});
+        else dispatch({type: 'setPlaylists', playlists: list as Playlist[]});
+      },
+      onError: (kind, error) => {
+        if (cancelled) return;
+        if (kind === 'shell') dispatch({type: 'loadFailed', error: error.message});
+        else dispatch({type: 'listFailed', kind, error: error.message || String(error)});
+      },
+    });
     return () => {
       cancelled = true;
     };
   }, []);
+
+  // Retry only failed startup lists, regardless of the other lists' contents.
+  const useListRetry = (kind: ListKind, failed: boolean) => useEffect(() => {
+    if (!failed) return;
+    let cancelled = false;
+    let timer: number;
+    const retry = async () => {
+      await retryFailedLists<Clip | Image | Playlist>([kind], {
+        clips: loadClips, images: loadImages, playlists: loadPlaylists,
+        onList: (kind, list) => {
+          if (cancelled) return;
+          if (kind === 'clips') dispatch({type: 'setClips', clips: list as Clip[]});
+          else if (kind === 'images') dispatch({type: 'setImages', images: list as Image[]});
+          else dispatch({type: 'setPlaylists', playlists: list as Playlist[]});
+        },
+        onError: () => {}, // Keep the original error visible until recovery.
+      });
+      if (!cancelled) timer = window.setTimeout(retry, 10000);
+    };
+    timer = window.setTimeout(retry, 10000);
+    return () => {cancelled = true; window.clearTimeout(timer);};
+  }, [kind, failed, loadClips, loadImages, loadPlaylists]);
+  useListRetry('clips', !!state.listErrors.clips);
+  useListRetry('images', !!state.listErrors.images);
+  useListRetry('playlists', !!state.listErrors.playlists);
 
   // The accent is a per-install preference, not a synced setting.
   useEffect(() => {

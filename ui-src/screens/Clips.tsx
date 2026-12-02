@@ -1,4 +1,4 @@
-import {useFavorites} from '../lib/favorites';
+import {filterFavorites} from '../lib/favoriteFilter';
 import {PlaylistMark} from '../components/PlaylistMark';
 import {useEffect, useRef, useState} from 'react';
 
@@ -29,9 +29,8 @@ export function Clips() {
     refreshImages,
     refreshPlaylists,
   } = useStore();
-  const favorites = useFavorites();
   const favoriteView = state.view === 'favorite-clips';
-  const visibleClips = favoriteView ? allVisibleClips.filter(clip => favorites.clips.includes(clip.slug)) : allVisibleClips;
+  const visibleClips = filterFavorites(allVisibleClips, favoriteView);
   const {playlists, currentPlaylistId, searchQuery, recentNew, status, config} = state;
 
   const playlist = currentPlaylistId
