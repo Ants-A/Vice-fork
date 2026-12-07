@@ -42,6 +42,7 @@ export interface ViewerProps {
   onSelect: (slug: string) => void;
   onClose: () => void;
   onAudioSettings: () => void;
+  onClipUpdated: (clip: Clip) => void;
   onTrim: (clip: Clip) => void;
   /** True while the trim modal is open over the viewer or the player bar. */
   trimOpen: boolean;
@@ -172,7 +173,13 @@ export function Viewer(props: ViewerProps) {
   const [renamingTitle, setRenamingTitle] = useState(false);
   const [volume, setVolume] = useState(storedVolume);
   const [muted, setMuted] = useState(storedMuted);
-  const [sourceAudioReady, setSourceAudioReady] = useState(false);
+  const mutedRef = useRef(muted);
+  mutedRef.current = muted;
+  const sourceAudioReady = useRef(false);
+  const updateSourceAudioReady = useCallback((ready: boolean) => {
+    sourceAudioReady.current = ready;
+    if (videoRef.current) videoRef.current.muted = mutedRef.current || ready;
+  }, []);
   const [nativeSourceLevel, setNativeSourceLevel] = useState(1);
   const [expanded, setExpanded] = useState(false);
   const [idle, setIdle] = useState(false);
@@ -197,12 +204,25 @@ export function Viewer(props: ViewerProps) {
   // open is a dependency too: the element is new and has no source (#249).
   const trimOpen = props.trimOpen;
   const wasTrimming = useRef(trimOpen);
+  const attachedClip = useRef<{slug: string; url: string} | null>(null);
+  const restorePosition = useRef<{url: string; at: number; playing: boolean} | null>(null);
+  const restoreListener = useRef<AbortController | null>(null);
+  useEffect(() => () => restoreListener.current?.abort(), []);
   useLayoutEffect(() => {
     const video = videoRef.current;
     const resumeAfterTrim = wasTrimming.current && !trimOpen;
     wasTrimming.current = trimOpen;
-    if (!open || !video || !clip) return;
+    if (!open || !video || !clip) {
+      restoreListener.current?.abort();
+      restorePosition.current = null;
+      attachedClip.current = null;
+      return;
+    }
+    if (attachedClip.current?.slug === clip.slug && attachedClip.current.url !== clip.video_url && video.getAttribute('src')) {
+      restorePosition.current = {url: clip.video_url, at: video.currentTime, playing: !video.paused};
+    }
     if (!source) {
+      restoreListener.current?.abort();
       if (video.getAttribute('src')) {
         video.pause();
         video.removeAttribute('src');
@@ -215,11 +235,25 @@ export function Viewer(props: ViewerProps) {
       if (resumeAfterTrim) playQuietly(video);
       return;
     }
+    restoreListener.current?.abort();
     video.pause();
     video.volume = volume * nativeSourceLevel;
-    video.muted = muted || sourceAudioReady;
+    video.muted = muted || sourceAudioReady.current;
+    const resume = restorePosition.current?.url === clip.video_url ? restorePosition.current : null;
+    restorePosition.current = null;
+    attachedClip.current = {slug: clip.slug, url: clip.video_url};
+    if (resume) {
+      const listener = new AbortController();
+      restoreListener.current = listener;
+      video.addEventListener('loadedmetadata', () => {
+        if (video.getAttribute('src') !== src) return;
+        seekTo(video, resume.at, true);
+        if (!wasTrimming.current && resume.playing) playQuietly(video);
+      }, {once: true, signal: listener.signal});
+    }
     video.src = src;
     video.load();
+    if (resume) return;
     setPosition({current: 0, duration: clip.duration ?? 0});
     if (!trimOpen) playQuietly(video);
     void api
@@ -259,7 +293,7 @@ export function Viewer(props: ViewerProps) {
     const video = videoRef.current;
     if (!video) return;
     video.volume = volume * nativeSourceLevel;
-    video.muted = muted || sourceAudioReady;
+    video.muted = muted || sourceAudioReady.current;
   });
 
   // Expanding is a layout change inside the Vice window, not the Fullscreen
@@ -775,7 +809,11 @@ export function Viewer(props: ViewerProps) {
               ))}
             </div>
 
-            <ViewerAudioSources clip={clip} videoRef={videoRef} active={open && !trimOpen} currentTime={position.current} duration={duration} onSeek={time => seekTo(videoRef.current, time, true)} volume={volume} muted={muted} onReadyChange={setSourceAudioReady} onNativeLevelChange={setNativeSourceLevel} onAudioSettings={props.onAudioSettings} />
+            <ViewerAudioSources clip={clip} videoRef={videoRef} active={open && !trimOpen}
+              currentTime={position.current} duration={duration} onSeek={time => seekTo(videoRef.current, time, true)}
+              volume={volume} muted={muted} onReadyChange={updateSourceAudioReady}
+              onNativeLevelChange={setNativeSourceLevel} onAudioSettings={props.onAudioSettings}
+              onClipUpdated={props.onClipUpdated} notify={props.notify} />
             <div hidden>
             <div className="viewer-hl-head">
               <span className="eyebrow">{t('viewer.highlightsHeading')}</span>

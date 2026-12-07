@@ -9,6 +9,7 @@ use std::{
 pub const CLIP_DURATION_MIN: i64 = 5;
 pub const CLIP_DURATION_MAX: i64 = 1800;
 pub const BUFFER_DURATION_MAX: i64 = 1800;
+pub const MAX_RECORDING_GAIN: f64 = 4.;
 macro_rules! section {
     ($name:ident { $($field:ident : $ty:ty = $default:expr),* $(,)? }) => {
         #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -237,11 +238,12 @@ impl Config {
                 *value = fallback.into();
             }
         }
-        self.recording.desktop_volume = finite_clamp(self.recording.desktop_volume, 1., 0., 2.);
+        self.recording.desktop_volume =
+            finite_clamp(self.recording.desktop_volume, 1., 0., MAX_RECORDING_GAIN);
         self.recording.microphone_volume =
-            finite_clamp(self.recording.microphone_volume, 1., 0., 2.);
+            finite_clamp(self.recording.microphone_volume, 1., 0., MAX_RECORDING_GAIN);
         for volume in self.recording.audio_track_volumes.values_mut() {
-            *volume = finite_clamp(*volume, 1., 0., 2.);
+            *volume = finite_clamp(*volume, 1., 0., MAX_RECORDING_GAIN);
         }
         self.notifications.sound_volume = finite_clamp(self.notifications.sound_volume, 1., 0., 1.);
         let mut seen = HashSet::new();
@@ -403,6 +405,20 @@ mod tests {
         assert_eq!(cfg.recording.color_depth, "8");
         assert_eq!(cfg.overlay.keys_scale, 3.);
         assert_eq!(cfg.hotkeys.clip, "KEY_F9");
+    }
+    #[test]
+    fn recording_gains_keep_four_times_volume_after_reload() {
+        let mut cfg = Config::default();
+        cfg.recording.desktop_volume = 4.;
+        cfg.recording.microphone_volume = 3.5;
+        cfg.recording
+            .audio_track_volumes
+            .insert("default_output".into(), 5.);
+        let mut restored: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        restored.normalize();
+        assert_eq!(restored.recording.desktop_volume, 4.);
+        assert_eq!(restored.recording.microphone_volume, 3.5);
+        assert_eq!(restored.recording.audio_track_volumes["default_output"], 4.);
     }
     #[test]
     fn microphone_is_enabled_by_default_but_explicit_choice_is_preserved() {

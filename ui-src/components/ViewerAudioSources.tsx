@@ -1,4 +1,5 @@
 import {useEffect, useMemo, useRef, useState, type RefObject} from 'react';
+import {api} from '../lib/api';
 import type {Clip} from '../lib/types';
 import {t} from '../lib/i18n';
 import {audioSync} from '../lib/audioSync';
@@ -8,25 +9,65 @@ import {useWaveform, Waveform} from './Waveform';
 const EMPTY_LEVELS: Record<number, number> = {};
 
 /** Independent decoded streams follow the video clock; GainNode permits amplification above 100%. */
-export function ViewerAudioSources({clip, videoRef, active, currentTime, duration, onSeek, volume, muted, onReadyChange, onAudioSettings, onNativeLevelChange}: {
+export function ViewerAudioSources({clip, videoRef, active, currentTime, duration, onSeek, volume, muted, onReadyChange, onAudioSettings, onNativeLevelChange, onClipUpdated, notify}: {
   clip: Clip | null; videoRef: RefObject<HTMLVideoElement | null>; active: boolean; currentTime: number; duration: number; onSeek: (time: number) => void; volume: number; muted: boolean; onReadyChange: (ready: boolean) => void; onAudioSettings: () => void; onNativeLevelChange: (level: number) => void;
+  onClipUpdated: (clip: Clip) => void;
+  notify: (title: string, detail?: string, tone?: 'accent' | 'error') => void;
 }) {
   const trackData = JSON.stringify(clip?.audio_tracks ?? []);
-  const hasDefaultMix = useMemo(() => {
-    const all: NonNullable<Clip['audio_tracks']> = JSON.parse(trackData);
-    return all.length > 2 && /^mix$/i.test(all[0].title.trim()) && all[0].default === true;
-  }, [trackData]);
-  const tracks = useMemo(() => {
+  const {hasDefaultMix, tracks} = useMemo(() => {
     const all: NonNullable<Clip['audio_tracks']> = JSON.parse(trackData);
     // Recordings with a compatibility mix expose that mix before their source streams.
-    const sources = all.length > 2 && /^mix$/i.test(all[0].title.trim()) ? all.slice(1) : all;
-    return sources.map((track, i) => ({...track, label: track.title && !/^(soundhandler|audiohandler)$/i.test(track.title.trim()) ? track.title : (i === 0 ? t('viewer.audioDevice') : i === 1 ? t('viewer.audioMicrophone') : t('viewer.audioNumber', {number: i + 1}))}));
+    const hasMix = all.length > 2 && /^mix$/i.test(all[0].title.trim());
+    const hasDefaultMix = hasMix && all[0].default === true;
+    const sources = hasMix ? all.slice(1) : all;
+    const includesMonitor = sources.some(({title}) => /^(device|default_output|device:.*\.monitor)$/i.test(title.trim()));
+    return {
+      hasDefaultMix,
+      tracks: sources.map((track, i) => ({
+        ...track,
+        label: track.title && !/^(soundhandler|audiohandler)$/i.test(track.title.trim()) ? track.title : (i === 0 ? t('viewer.audioDevice') : i === 1 ? t('viewer.audioMicrophone') : t('viewer.audioNumber', {number: i + 1})),
+        isolated: hasDefaultMix && includesMonitor && /^(app:|app-inverse:)/i.test(track.title.trim()),
+      })),
+    };
   }, [trackData]);
   const [status, setStatus] = useState<'loading' | 'ready' | 'failed' | 'stalled'>('loading');
-  const [levelState, setLevelState] = useState<{slug: string | undefined; values: Record<number, number>}>({slug: clip?.slug, values: {}});
-  const levels = levelState.slug === clip?.slug ? levelState.values : EMPTY_LEVELS;
-  useEffect(() => { setLevelState(current => current.slug === clip?.slug ? current : {slug: clip?.slug, values: {}}); }, [clip?.slug]);
-  const [nodes, setNodes] = useState<Array<{audio: HTMLAudioElement; gain: GainNode; index: number}>>([]);
+  const clipUrl = clip?.video_url;
+  const [levelState, setLevelState] = useState<{url: string | undefined; values: Record<number, number>}>({url: clipUrl, values: {}});
+  const levels = levelState.url === clipUrl ? levelState.values : EMPTY_LEVELS;
+  const dirty = tracks.some(track => (levels[track.index] ?? 100) !== 100);
+  const [saving, setSaving] = useState(false);
+  const saveInFlight = useRef(false);
+  useEffect(() => {
+    setLevelState(current => current.url === clipUrl ? current : {url: clipUrl, values: {}});
+  }, [clipUrl]);
+  const saveLevels = async () => {
+    if (!clip || !dirty || saveInFlight.current) return;
+    const revision = new URL(clip.video_url, window.location.href).searchParams.get('v');
+    if (!revision) return;
+    const changed: Record<number, number> = {};
+    for (const {index} of tracks) {
+      const level = levels[index] ?? 100;
+      if (level !== 100) changed[index] = level / 100;
+    }
+    saveInFlight.current = true;
+    setSaving(true);
+    try {
+      const {clip: updated} = await api.saveClipAudioLevels(clip.slug, revision, changed);
+      onClipUpdated(updated);
+      setLevelState(current => current.url === clip.video_url ? {url: updated.video_url, values: {}} : current);
+      notify(t('viewer.audioLevelsSaved'));
+    } catch (error) {
+      notify(t('viewer.audioLevelsSaveFailed'), (error as Error).message, 'error');
+    } finally {
+      saveInFlight.current = false;
+      setSaving(false);
+    }
+  };
+  const [nodes, setNodes] = useState<Array<{audio: HTMLAudioElement; gain: GainNode; index: number; isolated: boolean}>>([]);
+  const output = useRef<{gain: GainNode; audible: boolean} | null>(null);
+  const masterLevel = useRef(0);
+  masterLevel.current = muted ? 0 : volume;
   const singleLevel = tracks.length === 1 ? levels[tracks[0].index] ?? 100 : 100;
   const nativeSingle = tracks.length === 1 && singleLevel <= 100;
   // Use the recorded compatibility mix until a source needs its own level.
@@ -44,14 +85,28 @@ export function ViewerAudioSources({clip, videoRef, active, currentTime, duratio
     }
     onReadyChange(false);
     setStatus('loading');
-    let context: AudioContext;
+    let context: AudioContext | undefined;
     let outputGain: GainNode;
+    let limiter: DynamicsCompressorNode;
     try {
       context = new AudioContext();
       outputGain = context.createGain();
       outputGain.gain.value = 0;
+      // Protect the sum at high gain before applying the viewer's master volume.
+      limiter = context.createDynamicsCompressor();
+      limiter.threshold.value = -4;
+      limiter.knee.value = 0;
+      limiter.ratio.value = 20;
+      limiter.attack.value = 0.001;
+      limiter.release.value = 0.05;
+      limiter.connect(outputGain);
       outputGain.connect(context.destination);
-    } catch { setStatus('failed'); return; }
+    } catch {
+      if (context) void context.close();
+      setNodes([]);
+      setStatus('failed');
+      return;
+    }
     // Separate streams may be unavailable on some systems; keep native playback in that case.
     let failed = false;
     let disposed = false;
@@ -60,16 +115,21 @@ export function ViewerAudioSources({clip, videoRef, active, currentTime, duratio
     const stalled = new Set<HTMLAudioElement>();
     const playingSources = new Set<HTMLAudioElement>();
     const revision = new URL(clip.video_url, window.location.href).search;
-    const entries: Array<{audio: HTMLAudioElement; gain: GainNode; index: number}> = [];
+    const entries: typeof nodes = [];
     const createdAudio: HTMLAudioElement[] = [];
+    const graphOutput = {gain: outputGain, audible: false};
     // Keep the embedded mix audible until every source has actually started.
     // A buffered element can still have a pending play() indefinitely.
     const updateOutput = () => {
       const audible = !disposed && !failed && ready &&
       context.state === 'running' && stalled.size === 0 &&
       entries.every(({audio}) => !audio.paused && playingSources.has(audio));
-      outputGain.gain.value = audible ? 1 : 0;
-      onReadyChange(audible);
+      if (graphOutput.audible === audible) return;
+      graphOutput.audible = audible;
+      // Hand off in one event to avoid briefly summing the native and edited mixes.
+      if (audible) onReadyChange(true);
+      outputGain.gain.value = audible ? masterLevel.current : 0;
+      if (!audible) onReadyChange(false);
     };
     try {
       for (const track of tracks) {
@@ -77,8 +137,8 @@ export function ViewerAudioSources({clip, videoRef, active, currentTime, duratio
         createdAudio.push(audio);
         audio.preload = 'auto';
         const gain = context.createGain();
-        context.createMediaElementSource(audio).connect(gain).connect(outputGain);
-        entries.push({audio, gain, index: track.index});
+        context.createMediaElementSource(audio).connect(gain).connect(limiter);
+        entries.push({audio, gain, index: track.index, isolated: track.isolated});
       }
     } catch {
       createdAudio.forEach(audio => { audio.pause(); audio.removeAttribute('src'); audio.load(); });
@@ -88,6 +148,7 @@ export function ViewerAudioSources({clip, videoRef, active, currentTime, duratio
       onReadyChange(false);
       return;
     }
+    output.current = graphOutput;
     setNodes(entries);
     const fail = () => {
       if (disposed || failed) return;
@@ -101,12 +162,12 @@ export function ViewerAudioSources({clip, videoRef, active, currentTime, duratio
         ready = true;
         setStatus('ready');
         updateOutput();
-        sync();
+        sync(true);
       }
     };
     const sourceWaiting = (event: Event) => {
       const audio = event.currentTarget as HTMLAudioElement;
-      if (!ready || failed || disposed || video.paused || video.seeking || buffering) return;
+      if (!ready || failed || disposed || video.paused || video.seeking || audio.seeking || buffering) return;
       stalled.add(audio);
       setStatus('stalled');
       entries.forEach(entry => entry.audio.pause());
@@ -149,9 +210,11 @@ export function ViewerAudioSources({clip, videoRef, active, currentTime, duratio
       if (!ready || failed || stalled.size > 0) return;
       for (const {audio} of entries) {
         const adjustment = audioSync(video.currentTime, audio.currentTime, video.playbackRate, audio.seeking);
-        if (!audio.seeking && (forceSeek || adjustment.seek !== null)) audio.currentTime = video.currentTime;
+        if (!audio.seeking && (adjustment.seek !== null || (forceSeek && Math.abs(video.currentTime - audio.currentTime) > 0.02))) {
+          audio.currentTime = video.currentTime;
+        }
         if (audio.playbackRate !== adjustment.rate) audio.playbackRate = adjustment.rate;
-        if (video.paused || video.seeking || buffering || video.readyState < 3) audio.pause();
+        if (video.paused || video.seeking || audio.seeking || buffering || video.readyState < 3) audio.pause();
         else if (audio.paused) void audio.play().catch(error => {
           if (error?.name !== 'AbortError') fail();
         });
@@ -177,6 +240,8 @@ export function ViewerAudioSources({clip, videoRef, active, currentTime, duratio
     return () => {
       disposed = true;
       window.clearInterval(timer);
+      outputGain.gain.value = 0;
+      output.current = null;
       onReadyChange(false);
       video.removeEventListener('play', play);
       video.removeEventListener('waiting', waiting);
@@ -190,8 +255,20 @@ export function ViewerAudioSources({clip, videoRef, active, currentTime, duratio
     };
   }, [active, clip?.slug, clip?.video_url, tracks, videoRef, onReadyChange, nativeSingle, nativeMix]);
   useEffect(() => {
-    nodes.forEach(({gain, index}) => { gain.gain.value = (muted ? 0 : volume) * (levels[index] ?? 100) / 100; });
-  }, [nodes, levels, volume, muted]);
+    nodes.forEach(({gain, index, isolated}) => {
+      const level = levels[index] ?? 100;
+      // The desktop monitor already includes app tracks. Audition an isolated
+      // app track only while it has a pending edit.
+      const target = isolated && level === 100 ? 0 : level / 100;
+      const now = gain.context.currentTime;
+      gain.gain.cancelScheduledValues(now);
+      gain.gain.setValueAtTime(gain.gain.value, now);
+      gain.gain.linearRampToValueAtTime(target, now + 0.01);
+    });
+  }, [nodes, levels]);
+  useEffect(() => {
+    if (output.current?.audible) output.current.gain.gain.value = muted ? 0 : volume;
+  }, [volume, muted]);
   return <section className="viewer-sources" aria-label={t('viewer.soundSources')}>
     <span className="eyebrow">{t('viewer.soundSources')}</span>
     {tracks.length > 0 && status !== 'ready' ? <p role="status">{t(status === 'failed' ? 'viewer.audioUnavailable' : status === 'stalled' ? 'viewer.audioStalled' : 'viewer.audioLoading')}</p> : null}
@@ -200,8 +277,13 @@ export function ViewerAudioSources({clip, videoRef, active, currentTime, duratio
       <button type="button" className="btn btn-quiet btn-sm" onClick={onAudioSettings}>{t('viewer.openAudioSettings')}</button>
     </div> : null}
     {tracks.length === 0 ? <p>{t('viewer.noAudioTracks')}</p> : tracks.map(track => <SourceLevel key={track.index}
-      name={track.label} clip={clip} index={track.index} currentTime={currentTime} duration={clip?.duration || duration} onSeek={onSeek} value={levels[track.index] ?? 100} disabled={tracks.length > 1 && status !== 'ready'}
-      onChange={value => setLevelState(current => ({slug: clip?.slug, values: {...(current.slug === clip?.slug ? current.values : EMPTY_LEVELS), [track.index]: value}}))} />)}
+      name={track.label} clip={clip} index={track.index} currentTime={currentTime} duration={clip?.duration || duration} onSeek={onSeek} value={levels[track.index] ?? 100} disabled={saving || (tracks.length > 1 && status === 'loading' && !dirty)}
+      onChange={value => setLevelState(current => ({url: clipUrl, values: {...(current.url === clipUrl ? current.values : EMPTY_LEVELS), [track.index]: value}}))} />)}
+    {tracks.length > 0 && <div className="viewer-source-actions">
+      <button type="button" className="btn btn-quiet btn-sm" disabled={!dirty || saving} onClick={() => void saveLevels()}>
+        {t(saving ? 'viewer.audioLevelsSaving' : 'viewer.saveAudioLevels')}
+      </button>
+    </div>}
   </section>;
 }
 

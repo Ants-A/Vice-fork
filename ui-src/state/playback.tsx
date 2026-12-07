@@ -237,6 +237,7 @@ export function PlaybackProvider({children}: {children: ReactNode}) {
         onSelect={setViewerSlug}
         onClose={() => setViewerSlug(null)}
         onAudioSettings={() => { setViewerSlug(null); dispatch({type: 'setView', view: 'settings', settingsTarget: 'audio'}); }}
+        onClipUpdated={clip => dispatch({type: 'ws', msg: {type: 'clip_saved', clip}})}
         onTrim={clip => openTrim(clip.slug)}
         trimOpen={trimSlug !== null}
         onRename={rename}

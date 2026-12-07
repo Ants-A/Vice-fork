@@ -1,6 +1,6 @@
 import {IconClose} from '../Icons';
 import {Select, Slider} from './Fields';
-import {tracksLostWithoutDesktopAudio} from '../../lib/settingsDraft';
+import {MAX_RECORDING_VOLUME, tracksLostWithoutDesktopAudio} from '../../lib/settingsDraft';
 import {t} from '../../lib/i18n';
 
 export interface AudioSource {
@@ -148,7 +148,7 @@ export function AudioTracks({
                 label={t('audioTracks.levelAria', {name: label(id)})}
                 value={volumes[id] ?? 100}
                 min={0}
-                max={200}
+                max={MAX_RECORDING_VOLUME}
                 step={5}
                 onChange={percent => onVolumeChange(id, percent)}
                 format={v => `${v}%`}
@@ -163,7 +163,7 @@ export function AudioTracks({
                 label={t('audioTracks.levelAria', {name: t('audioTracks.micTrack')})}
                 value={micTrack.value}
                 min={0}
-                max={200}
+                max={MAX_RECORDING_VOLUME}
                 step={5}
                 onChange={micTrack.onChange}
                 format={v => `${v}%`}

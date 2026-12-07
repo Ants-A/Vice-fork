@@ -15,6 +15,7 @@ import {
   type EffectsMode,
 } from '../lib/effects';
 import {
+  MAX_RECORDING_VOLUME,
   RESOLUTION_PRESETS,
   SOUND_FIELDS,
   bufferNote,
@@ -722,7 +723,7 @@ export function Settings() {
                   label={t('settings.desktopVolume')}
                   value={draft.desktopVolume}
                   min={0}
-                  max={200}
+                  max={MAX_RECORDING_VOLUME}
                   step={5}
                   onChange={desktopVolume => update({desktopVolume})}
                   format={v => `${v}%`}
@@ -735,7 +736,7 @@ export function Settings() {
                   label={t('settings.micVolume')}
                   value={draft.micVolume}
                   min={0}
-                  max={200}
+                  max={MAX_RECORDING_VOLUME}
                   step={5}
                   onChange={micVolume => update({micVolume})}
                   format={v => `${v}%`}

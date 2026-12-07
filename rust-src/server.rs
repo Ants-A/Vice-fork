@@ -139,6 +139,9 @@ fn identity_cache_key(path: &FsPath, identity: media::FileIdentity) -> String {
         identity.inode
     )
 }
+fn video_revision(identity: media::FileIdentity) -> String {
+    format!("{}-{}-{}", identity.size, identity.mtime_ns, identity.inode)
+}
 pub(crate) fn cache_key(path: &FsPath) -> String {
     identity_cache_key(path, media::FileIdentity::read(path).unwrap_or_default())
 }
@@ -1189,7 +1192,7 @@ fn clip_record(
         "favorite":if meta.is_null() || meta.get("tags").is_none() { Value::Null } else { json!(meta["tags"]["vice_favorite"].as_str() == Some("1")) },
         "metadata_pending":(meta["duration"].is_null() || !meta["tags"].is_object() || missing_mix_disposition(meta))&&meta["unreadable"]!=true,"duration":meta.get("duration"),"width":meta.get("width"),"height":meta.get("height"),"vcodec":meta.get("vcodec"),
         "audio_tracks":meta.get("audio_tracks").cloned().unwrap_or(json!([])),"unreadable":meta["unreadable"].as_bool().unwrap_or(false),"unreadable_reason":meta["unreadable_reason"].as_str().unwrap_or(""),
-        "share_url":format!("{base}/c/{token}"),"share_is_public":public,"video_url":format!("/v/{}?v={size}-{mtime}",enc(slug)),"thumb_url":format!("/t/{}?v={size}-{mtime}",enc(slug))})
+        "share_url":format!("{base}/c/{token}"),"share_is_public":public,"video_url":format!("/v/{}?v={}",enc(slug),video_revision(identity)),"thumb_url":format!("/t/{}?v={size}-{mtime}",enc(slug))})
 }
 
 fn local_ip() -> String {
@@ -1630,7 +1633,9 @@ async fn trim_frame(s: Shared, path: &FsPath, query: &str) -> ApiResult {
     let version = query.split('&').find_map(|part| part.strip_prefix("v="))
         .ok_or_else(|| bad("trim frame revision is required"))?;
     let indexed = s.identity(path).await.ok_or_else(missing)?;
-    if version != format!("{}-{}", indexed.size, indexed.mtime_ns) {
+    if version != video_revision(indexed)
+        && version != format!("{}-{}", indexed.size, indexed.mtime_ns)
+    {
         return Err(bad("clip changed before trim frame capture"));
     }
     if let Some(duration) = s.cached_meta(path).await.and_then(|meta| meta["duration"].as_f64())
@@ -2942,6 +2947,9 @@ async fn media_api(
             clipboard(&path, true).await?;
             ok(json!({"ok":true}))
         }
+        ("POST", ["audio-levels"]) if !image => {
+            save_clip_audio_levels(&s, slug, &path, &body).await
+        }
         ("GET", ["waveform", index]) if !image => {
             let index: usize = index.parse().map_err(|_| bad("invalid audio track"))?;
             let meta = s.meta(&path).await;
@@ -3009,6 +3017,99 @@ async fn media_api(
         }
         _ => Err(missing()),
     }
+}
+
+async fn save_clip_audio_levels(s: &Shared, slug: &str, path: &FsPath, body: &Value) -> ApiResult {
+    let revision = body["revision"]
+        .as_str()
+        .ok_or_else(|| bad("clip revision is required"))?;
+    let requested = body["levels"]
+        .as_object()
+        .ok_or_else(|| bad("audio levels are required"))?;
+    let mut levels = BTreeMap::new();
+    for (index, gain) in requested {
+        let index = index
+            .parse::<usize>()
+            .ok()
+            .filter(|i| i.to_string() == *index)
+            .ok_or_else(|| bad("invalid audio source"))?;
+        let gain = gain
+            .as_f64()
+            .filter(|gain| (0.0..=4.0).contains(gain))
+            .ok_or_else(|| bad("audio level must be between 0 and 4"))?;
+        if gain != 1.0 {
+            levels.insert(index, gain);
+        }
+    }
+    if levels.is_empty() {
+        return Err(bad("no audio levels changed"));
+    }
+
+    let _slot = s.trim_slots.acquire().await.map_err(anyhow::Error::from)?;
+    let read_identity = || {
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || media::FileIdentity::read(&path))
+    };
+    let identity = read_identity()
+        .await
+        .map_err(anyhow::Error::from)?
+        .map_err(anyhow::Error::from)?;
+    if revision != video_revision(identity) {
+        return Err(bad("the clip changed before audio levels could be saved"));
+    }
+    let before = media::probe_media(path).await?;
+    let ext = s.media_format(path).await;
+    let staged = MediaTemp(path.with_file_name(format!(
+        ".vice-levels-{}.{ext}",
+        uuid::Uuid::new_v4().simple()
+    )));
+    let args = media::audio_level_args(path, &staged.0, &before.audio_tracks, &levels)
+        .map_err(|_| bad("invalid audio source"))?;
+    run_media_attempt(s, path, args, 900, "audio_levels_progress").await?;
+    let after = media::probe_media(&staged.0).await?;
+    if before.audio_streams != after.audio_streams || (before.duration - after.duration).abs() > 0.1
+    {
+        return Err(bad("the edited file failed validation"));
+    }
+    let metadata = serde_json::to_value(after).map_err(anyhow::Error::from)?;
+    let _edit = s.edits.lock().await;
+    if s.files
+        .read()
+        .await
+        .get(slug)
+        .is_none_or(|current| current != path)
+        || read_identity()
+            .await
+            .map_err(anyhow::Error::from)?
+            .map_err(anyhow::Error::from)?
+            != identity
+    {
+        return Err(bad("the clip changed while audio levels were being saved"));
+    }
+    let original = path.to_path_buf();
+    let source = staged.0.clone();
+    let target = original.clone();
+    let identity = tokio::task::spawn_blocking(move || -> Result<_> {
+        preserve_clip_date(&original, &source)?;
+        std::fs::set_permissions(&source, std::fs::metadata(&original)?.permissions())?;
+        let identity = media::FileIdentity::read(&source)?;
+        std::fs::rename(source, target)?;
+        Ok(identity)
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    s.invalidate_media(path).await;
+    s.identities.write().await.insert(path.into(), identity);
+    s.metadata
+        .lock()
+        .await
+        .insert(path.into(), (identity.size, identity.mtime_ns, metadata));
+    s.metadata_dirty
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    s.flush_metadata(false).await;
+    let clip = s.clip_json(slug, path, true).await;
+    s.emit(json!({"type":"clip_saved","clip":clip}));
+    ok(json!({"ok":true,"slug":slug,"clip":clip}))
 }
 #[cfg(test)]
 fn safe_name(name: &str) -> Option<String> {
@@ -4199,6 +4300,154 @@ mod tests {
         assert!(gpu_capacity_error("Resource temporarily unavailable"));
         assert!(!gpu_capacity_error("unsupported pixel format"));
     }
+
+    #[tokio::test]
+    async fn save_audio_levels_rewrites_clip_and_refreshes_default_mix() {
+        if !crate::recorder::has_program("ffmpeg") || !crate::recorder::has_program("ffprobe") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mp4");
+        let run = |args: &[&str]| {
+            std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error"])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let created = run(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=s=64x64:d=1:r=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=400:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=800:duration=1",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            "-metadata:s:a:0",
+            "handler_name=Mix",
+            "-disposition:a:0",
+            "default",
+            "-metadata:s:a:1",
+            "handler_name=Device",
+            "-metadata:s:a:2",
+            "handler_name=Microphone",
+            "-metadata",
+            "vice_favorite=1",
+            "-movflags",
+            "+use_metadata_tags",
+            path.to_str().unwrap(),
+        ]);
+        assert!(
+            created.status.success(),
+            "{}",
+            String::from_utf8_lossy(&created.stderr)
+        );
+        let packet_hash = |stream: &str| {
+            let result = run(&[
+                "-i",
+                path.to_str().unwrap(),
+                "-map",
+                stream,
+                "-c",
+                "copy",
+                "-f",
+                "hash",
+                "-",
+            ]);
+            assert!(result.status.success());
+            result.stdout
+        };
+        let rms = |stream: &str| {
+            let result = run(&[
+                "-i",
+                path.to_str().unwrap(),
+                "-map",
+                stream,
+                "-ss",
+                "0.1",
+                "-t",
+                "0.7",
+                "-ac",
+                "1",
+                "-f",
+                "f32le",
+                "-",
+            ]);
+            assert!(result.status.success());
+            let (samples, tail) = result.stdout.as_chunks::<4>();
+            assert!(tail.is_empty());
+            (samples
+                .iter()
+                .map(|bytes| f32::from_le_bytes(*bytes).powi(2))
+                .sum::<f32>()
+                / samples.len() as f32)
+                .sqrt()
+        };
+        let video = packet_hash("0:v");
+        let mic = packet_hash("0:a:2");
+        let device_rms = rms("0:a:1");
+        let mix_rms = rms("0:a:0");
+        let identity = media::FileIdentity::read(&path).unwrap();
+        let state = AppState::new(Config::default());
+        state
+            .files
+            .write()
+            .await
+            .insert("clip".into(), path.clone());
+        state
+            .identities
+            .write()
+            .await
+            .insert(path.clone(), identity);
+        let request = json!({"revision":video_revision(identity), "levels":{"1":4}});
+        let saved = save_clip_audio_levels(&state, "clip", &path, &request).await;
+        assert!(saved.is_ok(), "{:?}", saved.err());
+        assert_eq!(packet_hash("0:v"), video);
+        assert_eq!(packet_hash("0:a:2"), mic);
+        assert!((rms("0:a:1") / device_rms - 4.0).abs() < 0.1);
+        assert!(rms("0:a:0") > mix_rms * 2.5);
+        let info = media::probe_media(&path).await.unwrap();
+        assert_eq!(info.audio_tracks[0]["default"], true);
+        assert_eq!(info.audio_tracks[1]["title"], "Device");
+        assert_eq!(info.audio_tracks[2]["title"], "Microphone");
+        assert_eq!(
+            info.tags.get("vice_favorite").map(String::as_str),
+            Some("1")
+        );
+        let updated = media::FileIdentity::read(&path).unwrap();
+        assert_eq!(updated.mtime_ns, identity.mtime_ns);
+        assert_ne!(video_revision(updated), video_revision(identity));
+        assert!(
+            save_clip_audio_levels(&state, "clip", &path, &request)
+                .await
+                .is_err()
+        );
+        let device = packet_hash("0:a:1");
+        let request = json!({"revision":video_revision(updated), "levels":{"2":0}});
+        let saved = save_clip_audio_levels(&state, "clip", &path, &request).await;
+        assert!(saved.is_ok(), "{:?}", saved.err());
+        assert_eq!(packet_hash("0:v"), video);
+        assert_eq!(packet_hash("0:a:1"), device);
+        assert!(rms("0:a:2") < 0.0001);
+    }
+
     #[tokio::test]
     async fn gpu_capacity_failure_waits_for_other_trim_before_retrying() {
         let dir = tempfile::tempdir().unwrap();

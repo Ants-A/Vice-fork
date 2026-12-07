@@ -1,6 +1,7 @@
 //! Linux replay recording backends. Every child has a private process group,
 //! drained stderr, bounded shutdown, and is reaped before its media is read.
-use crate::config::{Config, RecordingConfig};
+use crate::config::{Config, MAX_RECORDING_GAIN, RecordingConfig};
+use crate::media::AUDIO_PEAK_LIMITER;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Local;
 use regex::Regex;
@@ -546,6 +547,20 @@ fn save_audio_pass(rc: &RecordingConfig) -> bool {
         && (rc.microphone_mono && rc.capture_microphone
             || (rc.desktop_volume - 1.).abs() > 0.01
             || (rc.microphone_volume - 1.).abs() > 0.01)
+}
+fn wf_captures_microphone(rc: &RecordingConfig) -> bool {
+    rc.capture_microphone && rc.wf_microphone_strategy == "mic_only"
+}
+fn peak_limiter_suffix(boosted: bool) -> String {
+    if boosted {
+        format!(",{AUDIO_PEAK_LIMITER}")
+    } else {
+        String::new()
+    }
+}
+fn audio_gain_filter(volume: f64) -> String {
+    let limiter = peak_limiter_suffix(volume > 1.);
+    format!("volume={volume}{limiter}")
 }
 pub fn gsr_audio_args(rc: &RecordingConfig, split_for_volume: bool) -> Vec<String> {
     let (tracks, _) = source_layout(rc);
@@ -1205,9 +1220,7 @@ impl Recorder {
         };
         match result {
             Ok(path) => {
-                if self.backend == "gpu-screen-recorder" {
-                    apply_audio(&path, &self.cfg.recording).await;
-                }
+                apply_audio(&path, &self.cfg.recording, &self.backend).await;
                 if self.cfg.recording.apply_watermark {
                     apply_watermark(&path).await;
                 }
@@ -1411,9 +1424,7 @@ impl Recorder {
             .context("session output path is missing")?;
         capture.stop().await?;
         verify_media(&path).await?;
-        if self.backend == "gpu-screen-recorder" {
-            apply_audio(&path, &self.cfg.recording).await;
-        }
+        apply_audio(&path, &self.cfg.recording, &self.backend).await;
         if self.cfg.recording.apply_watermark {
             apply_watermark(&path).await;
         }
@@ -1983,7 +1994,7 @@ async fn segment_command(
         if let Some(display) = display.or(rc.display.as_deref()).filter(|s| !s.is_empty()) {
             cmd.extend(["-o".into(), display.into()]);
         }
-        if rc.capture_microphone && rc.wf_microphone_strategy == "mic_only" {
+        if wf_captures_microphone(rc) {
             cmd.push(format!(
                 "--audio={}",
                 pulse_source(true, &rc.microphone_source).await
@@ -2074,27 +2085,42 @@ async fn segment_command(
     }
     cmd.extend(flags);
     let separate = !rc.audio_tracks.is_empty();
-    let device_volume = if separate { rc.audio_track_volumes.get("default_output").copied().unwrap_or(1.) } else { rc.desktop_volume }.clamp(0., 2.);
-    let mic_volume = if separate { rc.audio_track_volumes.get(&mic_source(rc)).copied().unwrap_or(rc.microphone_volume) } else { rc.microphone_volume }.clamp(0., 2.);
+    let device_volume = if separate {
+        rc.audio_track_volumes
+            .get("default_output")
+            .copied()
+            .unwrap_or(1.)
+    } else {
+        rc.desktop_volume
+    }
+    .clamp(0., MAX_RECORDING_GAIN);
+    let mic_volume = if separate {
+        rc.audio_track_volumes
+            .get(&mic_source(rc))
+            .copied()
+            .unwrap_or(rc.microphone_volume)
+    } else {
+        rc.microphone_volume
+    }
+    .clamp(0., MAX_RECORDING_GAIN);
     if input_count == 2 {
+        let limiter = peak_limiter_suffix(device_volume > 1. || mic_volume > 1.);
+        let device_gain = audio_gain_filter(device_volume);
+        let mic_gain = audio_gain_filter(mic_volume);
         let mic = if rc.microphone_mono {
             "pan=mono|c0=0.5*c0+0.5*c1,"
         } else {
             ""
         };
         let graph = if separate && !rc.audio_tracks_mix_first {
-            format!("[1:a]volume={}[device];[2:a]{mic}volume={}[microphone]", device_volume, mic_volume)
+            format!("[1:a]{device_gain}[device];[2:a]{mic}{mic_gain}[microphone]")
         } else if separate {
             format!(
-                "[1:a]volume={},asplit=2[desktop][device];[2:a]{mic}volume={},asplit=2[mic][microphone];[desktop][mic]amix=inputs=2:normalize=0[audio]",
-                device_volume,
-                mic_volume
+                "[1:a]{device_gain},asplit=2[desktop][device];[2:a]{mic}{mic_gain},asplit=2[mic][microphone];[desktop][mic]amix=inputs=2:normalize=0{limiter}[audio]"
             )
         } else {
             format!(
-                "[1:a]volume={}[desktop];[2:a]{mic}volume={}[mic];[desktop][mic]amix=inputs=2:normalize=0[audio]",
-                device_volume,
-                mic_volume
+                "[1:a]{device_gain}[desktop];[2:a]{mic}{mic_gain}[mic];[desktop][mic]amix=inputs=2:normalize=0{limiter}[audio]"
             )
         };
         cmd.extend(["-filter_complex".into(), graph]);
@@ -2120,9 +2146,12 @@ async fn segment_command(
             device_volume
         };
         if rc.capture_microphone && rc.microphone_mono {
-            cmd.extend(["-af".into(), format!("pan=mono|c0=0.5*c0+0.5*c1,volume={volume}")]);
+            cmd.extend([
+                "-af".into(),
+                format!("pan=mono|c0=0.5*c0+0.5*c1,{}", audio_gain_filter(volume)),
+            ]);
         } else if (volume - 1.).abs() > 0.01 {
-            cmd.extend(["-af".into(), format!("volume={volume}")]);
+            cmd.extend(["-af".into(), audio_gain_filter(volume)]);
         }
         cmd.extend(strings(&["-map", "0:v:0", "-map", "1:a:0"]));
         let title = if rc.capture_microphone { "Microphone" } else { "Device" };
@@ -2135,10 +2164,46 @@ async fn segment_command(
     cmd.extend(["-y".into(), path.to_string_lossy().into_owned()]);
     Ok(cmd)
 }
-async fn apply_audio(path: &Path, rc: &RecordingConfig) {
-    let (layout, mixed) = source_layout(rc);
+async fn apply_audio(path: &Path, rc: &RecordingConfig, backend: &str) {
+    let (layout, mixed) = match backend {
+        "gpu-screen-recorder" => source_layout(rc),
+        "wf-recorder" => (vec![], false),
+        _ => return, // FFmpeg capture applies levels directly.
+    };
     let separate = !layout.is_empty();
-    if !separate && !save_audio_pass(rc) {
+    let single_source_gain = if backend == "wf-recorder" {
+        let mic = wf_captures_microphone(rc);
+        if !mic && !rc.capture_audio {
+            return;
+        }
+        let (source, fallback) = if mic {
+            (mic_source(rc), rc.microphone_volume)
+        } else {
+            (
+                "default_output".into(),
+                if rc.audio_tracks.is_empty() {
+                    rc.desktop_volume
+                } else {
+                    1.
+                },
+            )
+        };
+        let volume = if rc.audio_tracks.is_empty() {
+            fallback
+        } else {
+            rc.audio_track_volumes
+                .get(&source)
+                .copied()
+                .unwrap_or(fallback)
+        };
+        if (volume - 1.).abs() <= 0.01 {
+            return;
+        }
+        Some(volume)
+    } else {
+        None
+    };
+    if single_source_gain.is_none() && !separate && !save_audio_pass(rc) {
         return;
     }
     let meta = match crate::media::probe_media(path).await {
@@ -2150,7 +2215,14 @@ async fn apply_audio(path: &Path, rc: &RecordingConfig) {
     }
     let mut graph = vec![];
     let mut maps = vec![];
-    if separate {
+    if let Some(volume) = single_source_gain {
+        if meta.audio_streams != 1 {
+            return;
+        }
+        let filter = audio_gain_filter(volume.clamp(0., MAX_RECORDING_GAIN));
+        graph.push(format!("[0:a:0]{filter}[mix]"));
+        maps.push("[mix]".into());
+    } else if separate {
         if meta.audio_streams != layout.len() {
             return;
         }
@@ -2166,7 +2238,7 @@ async fn apply_audio(path: &Path, rc: &RecordingConfig) {
                         .get(t)
                         .copied()
                         .unwrap_or_else(|| if t == &mic { rc.microphone_volume } else { 1. })
-                        .clamp(0., 2.)
+                        .clamp(0., MAX_RECORDING_GAIN)
                 }
             })
             .collect();
@@ -2186,7 +2258,8 @@ async fn apply_audio(path: &Path, rc: &RecordingConfig) {
             if mixed && index == 0 {
                 continue;
             }
-            let mut filter = format!("[0:a:{index}]aformat=channel_layouts=stereo,volume={volume}");
+            let gain = audio_gain_filter(*volume);
+            let mut filter = format!("[0:a:{index}]aformat=channel_layouts=stereo,{gain}");
             if members.contains(&index) {
                 filter.push_str(&format!(",asplit=2[v{index}][m{index}]"));
             } else {
@@ -2195,8 +2268,9 @@ async fn apply_audio(path: &Path, rc: &RecordingConfig) {
             graph.push(filter);
         }
         if mixed && !members.is_empty() {
+            let limiter = peak_limiter_suffix(members.iter().any(|&i| volumes[i] > 1.));
             graph.push(format!(
-                "{}amix=inputs={}:normalize=0[mix]",
+                "{}amix=inputs={}:normalize=0{limiter}[mix]",
                 members
                     .iter()
                     .map(|i| format!("[m{i}]"))
@@ -2221,7 +2295,14 @@ async fn apply_audio(path: &Path, rc: &RecordingConfig) {
         } else {
             ""
         };
-        graph.push(format!("[0:a:0]aformat=channel_layouts=stereo,volume={}[desktop];[0:a:1]{mono}aformat=channel_layouts=stereo,volume={}[mic];[desktop][mic]amix=inputs=2:normalize=0[mix]",rc.desktop_volume.clamp(0.,2.),rc.microphone_volume.clamp(0.,2.)));
+        let desktop = rc.desktop_volume.clamp(0., MAX_RECORDING_GAIN);
+        let mic = rc.microphone_volume.clamp(0., MAX_RECORDING_GAIN);
+        let limiter = peak_limiter_suffix(desktop > 1. || mic > 1.);
+        let desktop = audio_gain_filter(desktop);
+        let mic = audio_gain_filter(mic);
+        graph.push(format!(
+            "[0:a:0]aformat=channel_layouts=stereo,{desktop}[desktop];[0:a:1]{mono}aformat=channel_layouts=stereo,{mic}[mic];[desktop][mic]amix=inputs=2:normalize=0{limiter}[mix]"
+        ));
         maps.push("[mix]".into());
     } else {
         let mic_only = rc.capture_microphone && !rc.capture_audio;
@@ -2230,14 +2311,13 @@ async fn apply_audio(path: &Path, rc: &RecordingConfig) {
         } else {
             ""
         };
-        graph.push(format!(
-            "[0:a:0]{mono}volume={}[mix]",
-            if mic_only {
-                rc.microphone_volume.clamp(0., 2.)
-            } else {
-                rc.desktop_volume.clamp(0., 2.)
-            }
-        ));
+        let volume = if mic_only {
+            rc.microphone_volume
+        } else {
+            rc.desktop_volume
+        };
+        let gain = audio_gain_filter(volume.clamp(0., MAX_RECORDING_GAIN));
+        graph.push(format!("[0:a:0]{mono}{gain}[mix]"));
         maps.push("[mix]".into());
     }
     let temporary = temporary_media(path, "levels");
@@ -2249,6 +2329,26 @@ async fn apply_audio(path: &Path, rc: &RecordingConfig) {
         cmd.extend(["-map".into(), map]);
     }
     cmd.extend(strings(&["-c:v", "copy", "-c:a", "aac", "-b:a", "192k"]));
+    if single_source_gain.is_some() {
+        let dispositions = meta.audio_tracks[0]["dispositions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("+");
+        let dispositions = if dispositions.is_empty() {
+            "0"
+        } else {
+            &dispositions
+        };
+        cmd.extend(strings(&[
+            "-map_metadata:s:a:0",
+            "0:s:a:0",
+            "-disposition:a:0",
+            dispositions,
+        ]));
+    }
     if separate {
         let mic = mic_source(rc);
         for (index, source) in layout.iter().enumerate() {
@@ -2269,7 +2369,12 @@ async fn apply_audio(path: &Path, rc: &RecordingConfig) {
         }
     }
     if path.extension().is_some_and(|e| e == "mp4") {
-        cmd.extend(strings(&["-movflags", "+faststart"]));
+        let flags = if single_source_gain.is_some() {
+            "+faststart+use_metadata_tags"
+        } else {
+            "+faststart"
+        };
+        cmd.extend(strings(&["-movflags", flags]));
     }
     cmd.extend(["-y".into(), temporary.to_string_lossy().into_owned()]);
     if checked_command(&cmd, 120).await.is_ok() && verify_media(&temporary).await.is_ok() {
@@ -2947,18 +3052,32 @@ while :; do sleep 0.1 & wait $!; done
         let mut cfg = Config::default();
         cfg.recording.encoder = "libx264".into();
         cfg.recording.audio_tracks_mix_first = false;
-        cfg.recording.audio_track_volumes.insert("default_output".into(), 0.5);
-        cfg.recording.audio_track_volumes.insert("default_input".into(), 1.5);
-        let cmd = segment_command(&cfg, None, "ffmpeg", Path::new("/tmp/vice-audio-test.mp4")).await.unwrap();
-        assert!(cmd.iter().any(|s| s.contains("volume=0.5[device]") && s.contains("volume=1.5[microphone]")));
+        cfg.recording
+            .audio_track_volumes
+            .insert("default_output".into(), 0.5);
+        cfg.recording
+            .audio_track_volumes
+            .insert("default_input".into(), 4.);
+        let path = Path::new("/tmp/vice-audio-test.mp4");
+        let cmd = segment_command(&cfg, None, "ffmpeg", path).await.unwrap();
+        let boosted = format!("volume=4,{AUDIO_PEAK_LIMITER}[microphone]");
+        assert!(
+            cmd.iter()
+                .any(|s| s.contains("volume=0.5[device]") && s.contains(&boosted))
+        );
         assert!(cmd.iter().any(|s| s == "handler_name=Device"));
         assert!(cmd.iter().any(|s| s == "handler_name=Microphone"));
-        assert!(!cmd.iter().any(|s| s == "handler_name=Mix" || s == "[audio]"));
+        assert!(
+            !cmd.iter()
+                .any(|s| s == "handler_name=Mix" || s == "[audio]")
+        );
         cfg.recording.audio_tracks_mix_first = true;
-        let cmd = segment_command(&cfg, None, "ffmpeg", Path::new("/tmp/vice-audio-test.mp4")).await.unwrap();
+        let cmd = segment_command(&cfg, None, "ffmpeg", path).await.unwrap();
         assert!(cmd.iter().any(|s| s == "handler_name=Mix"));
+        let limited_mix = format!("amix=inputs=2:normalize=0,{AUDIO_PEAK_LIMITER}[audio]");
+        assert!(cmd.iter().any(|s| s.contains(&limited_mix)));
         cfg.recording.audio_tracks = vec!["app:Discord".into()];
-        assert!(segment_command(&cfg, None, "ffmpeg", Path::new("/tmp/vice-audio-test.mp4")).await.is_err());
+        assert!(segment_command(&cfg, None, "ffmpeg", path).await.is_err());
     }
     #[test]
     fn microphone_off_removes_only_selected_input_from_all_tracks() {
@@ -3234,6 +3353,29 @@ while :; do sleep 0.1 & wait $!; done
         args.push(path.to_string_lossy().into_owned());
         checked_command(&args, 30).await.unwrap();
     }
+    async fn audio_level_db(path: &Path, track: usize) -> f64 {
+        let args = vec![
+            "ffmpeg".into(),
+            "-i".into(),
+            path.to_string_lossy().into_owned(),
+            "-map".into(),
+            format!("0:a:{track}"),
+            "-af".into(),
+            "aformat=channel_layouts=stereo,volumedetect".into(),
+            "-f".into(),
+            "null".into(),
+            "-".into(),
+        ];
+        let result = output(&args, 30).await.unwrap();
+        assert!(result.status.success());
+        String::from_utf8_lossy(&result.stderr)
+            .lines()
+            .find_map(|line| line.split_once("mean_volume: "))
+            .and_then(|(_, level)| level.strip_suffix(" dB"))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
     #[tokio::test]
     async fn real_multitrack_trim_preserves_video_and_audio() {
         if !has_program("ffmpeg") || !has_program("ffprobe") {
@@ -3266,13 +3408,74 @@ while :; do sleep 0.1 & wait $!; done
             audio_tracks_mix_first: false,
             ..Default::default()
         };
-        rc.audio_track_volumes.insert("default_input".into(), 0.25);
-        apply_audio(&path, &rc).await;
+        rc.audio_track_volumes.insert("default_input".into(), 4.);
+        let before = audio_level_db(&path, 1).await;
+        apply_audio(&path, &rc, "gpu-screen-recorder").await;
+        let gain_db = audio_level_db(&path, 1).await - before;
+        assert!((11.5..12.5).contains(&gain_db), "{gain_db} dB");
         let leveled = crate::media::probe_media(&path).await.unwrap();
         assert_eq!(leveled.audio_streams, 2);
         assert_eq!(leveled.audio_tracks[0]["title"], "Device");
         assert_eq!(leveled.audio_tracks[1]["title"], "Microphone");
         assert_eq!((leveled.width, leveled.height), (160, 90));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[tokio::test]
+    async fn wf_capture_applies_the_selected_microphone_volume() {
+        if !has_program("ffmpeg") || !has_program("ffprobe") {
+            return;
+        }
+        let dir = temp_dir();
+        let path = dir.join("recording.mkv");
+        let mut args = strings(&[
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=10",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:sample_rate=48000",
+            "-t",
+            "1",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "1",
+            "-c:a",
+            "aac",
+            "-metadata:s:a:0",
+            "title=Microphone",
+            "-metadata:s:a:0",
+            "language=eng",
+            "-disposition:a:0",
+            "original",
+        ]);
+        args.push(path.to_string_lossy().into_owned());
+        checked_command(&args, 30).await.unwrap();
+        let rc = RecordingConfig {
+            microphone_volume: 4.,
+            wf_microphone_strategy: "mic_only".into(),
+            ..Default::default()
+        };
+        let before = audio_level_db(&path, 0).await;
+        apply_audio(&path, &rc, "wf-recorder").await;
+        let gain_db = audio_level_db(&path, 0).await - before;
+        assert!((11.5..12.5).contains(&gain_db), "{gain_db} dB");
+        let leveled = crate::media::probe_media(&path).await.unwrap();
+        let track = &leveled.audio_tracks[0];
+        assert_eq!(track["title"], "Microphone");
+        assert_eq!(track["language"], "eng");
+        assert_eq!(track["default"], false);
+        assert!(
+            track["dispositions"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("original"))
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[tokio::test]

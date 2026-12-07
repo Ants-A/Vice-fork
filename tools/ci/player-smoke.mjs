@@ -393,6 +393,35 @@ esac
     assert(await cdp.evaluate(`!document.querySelector('.viewer-video').muted`), 'master unmute did not restore native mix');
     await cdp.evaluate(`{const input=document.querySelector('.player-volume-range');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'0.5');input.dispatchEvent(new Event('input',{bubbles:true}));}`);
     await until(() => cdp.evaluate(`Math.abs(document.querySelector('.viewer-video').volume-0.5)<0.001`), 'master volume did not control native mix');
+    const beforeSave = await (await fetch(`${base}/api/clips/smoke`)).json();
+    await cdp.evaluate(`{
+      const video=document.querySelector('.viewer-video');
+      video.pause();
+      video.currentTime=2;
+      const input=document.querySelector('.viewer-source-percent input');
+      input.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'50');
+      input.dispatchEvent(new Event('input',{bubbles:true}));
+    }`);
+    const savePoint = await cdp.evaluate(`{
+      const button=document.querySelector('.viewer-source-actions button');
+      button.scrollIntoView({block:'center'});
+      const rect=button.getBoundingClientRect();
+      ({x:rect.left+rect.width/2,y:rect.top+rect.height/2});
+    }`);
+    await cdp.send('Input.dispatchMouseEvent',{type:'mouseMoved',...savePoint});
+    await cdp.send('Input.dispatchMouseEvent',{type:'mousePressed',...savePoint,button:'left',clickCount:1});
+    await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',...savePoint,button:'left',clickCount:1});
+    await until(async () => {
+      const updated = await (await fetch(`${base}/api/clips/smoke`)).json();
+      return updated.video_url !== beforeSave.video_url;
+    }, 'saving audio did not replace the clip file');
+    await until(() => cdp.evaluate(`(() => {
+      const video=document.querySelector('.viewer-video');
+      const inputs=Array.from(document.querySelectorAll('.viewer-source-percent input'));
+      return video.readyState >= 2 && !video.seeking && video.paused && Math.abs(video.currentTime-2)<0.15 &&
+        inputs.length===2 && inputs.every(input=>input.value==='100');
+    })()`), 'saved audio did not reload at the paused playhead with fresh levels');
     throw new Error('AUDIO_MIX_SMOKE_PASSED');
   }
   if (process.env.VICE_SMOKE_AUDIO_PENDING === '1') {

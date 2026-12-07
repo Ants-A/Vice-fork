@@ -2,6 +2,8 @@ import {formatLengthLong} from './format';
 import {t} from './i18n';
 import type {Config} from './types';
 
+export const MAX_RECORDING_VOLUME = 400;
+
 /**
  * The settings form as plain data.
  *

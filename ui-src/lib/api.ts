@@ -66,6 +66,8 @@ export const api = {
   setFavorite: (kind: 'clips' | 'images', slug: string, favorite: boolean) =>
     post<Clip | Image>(`/api/${kind}/${enc(slug)}/favorite`, {favorite}),
   clipInfo: (slug: string) => request<Clip>(`/api/clips/${enc(slug)}`),
+  saveClipAudioLevels: (slug: string, revision: string, levels: Record<number, number>) =>
+    post<{ok: true; slug: string; clip: Clip}>(`/api/clips/${enc(slug)}/audio-levels`, {revision, levels}),
   createPlaybackSession: (slug: string) => post<{id: string}>(`/api/clips/${enc(slug)}/playback-session`),
   touchPlaybackSession: (id: string) => post<void>(`/api/playback/${enc(id)}/touch`),
   closePlaybackSession: (id: string) => request<void>(`/api/playback/${enc(id)}`, {method: 'DELETE', keepalive: true}),

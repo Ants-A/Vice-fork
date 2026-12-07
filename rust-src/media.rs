@@ -3,12 +3,16 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     process::Output,
     time::Duration,
 };
 use tokio::process::Command;
+
+// Leave headroom for peaks introduced by lossy encoding and keep quiet
+// audio quiet by disabling automatic makeup gain.
+pub(crate) const AUDIO_PEAK_LIMITER: &str = "alimiter=limit=0.95:level=0:latency=1";
 
 /// The library scanner reads this once; gallery requests need no network stat.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,7 +264,9 @@ pub async fn probe_media(path: &Path) -> Result<MediaInfo> {
     let audio_tracks: Vec<Value>=streams.iter().filter(|s|s["codec_type"]=="audio").enumerate().map(|(index,s)| {
         let tags=tags(&s["tags"]);
         json!({"index":index,"codec":s["codec_name"].as_str().unwrap_or(""),"title":tags.get("title").or_else(|| tags.get("handler_name")).map(|s|s.chars().take(200).collect::<String>()).unwrap_or_default(),
-            "language":tags.get("language").map(|s|s.chars().take(32).collect::<String>()).unwrap_or_default(),"channels":s["channels"].as_u64().unwrap_or(0),"default":s["disposition"]["default"].as_i64()==Some(1)})
+            "language":tags.get("language").map(|s|s.chars().take(32).collect::<String>()).unwrap_or_default(),"channels":s["channels"].as_u64().unwrap_or(0),"default":s["disposition"]["default"].as_i64()==Some(1),
+            "dispositions":s["disposition"].as_object().into_iter().flatten().filter_map(|(name, flag)| (flag.as_i64() == Some(1)).then_some(name)).collect::<Vec<_>>(),
+            "tags": tags})
     }).collect();
     Ok(MediaInfo {
         width: video["width"].as_u64().unwrap_or(0) as u32,
@@ -271,6 +277,150 @@ pub async fn probe_media(path: &Path) -> Result<MediaInfo> {
         audio_tracks,
         tags: tags(&data["format"]["tags"]),
     })
+}
+
+/// Re-encode changed sources and the compatibility mix. All other streams
+/// are mapped directly so they keep their original compressed samples.
+pub fn audio_level_args(
+    source: &Path,
+    target: &Path,
+    tracks: &[Value],
+    levels: &BTreeMap<usize, f64>,
+) -> Result<Vec<String>> {
+    let title = |index: usize| tracks[index]["title"].as_str().unwrap_or("").trim();
+    let has_mix = tracks.len() > 2 && title(0).eq_ignore_ascii_case("Mix");
+    if levels
+        .keys()
+        .any(|&i| i >= tracks.len() || (has_mix && i == 0))
+    {
+        bail!("invalid audio source");
+    }
+
+    // Recordings with a desktop monitor leave isolated app tracks out of
+    // their default mix to avoid playing the same application twice.
+    let has_monitor = (1..tracks.len()).any(|i| {
+        let name = title(i);
+        name == "Device"
+            || name == "default_output"
+            || (name.starts_with("device:") && name.ends_with(".monitor"))
+    });
+    let mix_sources: Vec<_> = (1..tracks.len())
+        .filter(|&i| {
+            has_mix
+                && !(has_monitor
+                    && (title(i).starts_with("app:") || title(i).starts_with("app-inverse:")))
+        })
+        .collect();
+    let rebuild_mix = mix_sources.iter().any(|i| levels.contains_key(i));
+    let mut graph = Vec::new();
+    let mut args = vec![
+        "ffmpeg".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-i".into(),
+        source.to_string_lossy().into_owned(),
+        "-map".into(),
+        "0".into(),
+        "-map".into(),
+        "-0:a".into(),
+        "-map_metadata".into(),
+        "0".into(),
+        "-c".into(),
+        "copy".into(),
+    ];
+    let webm = target.extension().is_some_and(|ext| ext == "webm");
+    for (index, track) in tracks.iter().enumerate() {
+        let gain = levels.get(&index).copied();
+        let mix_member = rebuild_mix && mix_sources.contains(&index);
+        if gain.is_some() || mix_member {
+            let mut filters = vec![format!("volume={}", gain.unwrap_or(1.0))];
+            if gain.is_some_and(|gain| gain > 1.0) {
+                filters.push(AUDIO_PEAK_LIMITER.into());
+            }
+            if gain.is_some() && mix_member {
+                graph.push(format!(
+                    "[0:a:{index}]{},asplit=2[edit{index}][send{index}]",
+                    filters.join(",")
+                ));
+            } else {
+                let label = if mix_member { "send" } else { "edit" };
+                graph.push(format!(
+                    "[0:a:{index}]{}[{label}{index}]",
+                    filters.join(",")
+                ));
+            }
+            if mix_member {
+                graph.push(format!("[send{index}]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo[mix{index}]"));
+            }
+        }
+        let is_mix = index == 0 && rebuild_mix;
+        if is_mix || gain.is_some() {
+            let channels = if is_mix {
+                2
+            } else {
+                track["channels"].as_u64().unwrap_or(2).max(1)
+            };
+            let bitrate = channels.min(4) * if webm { 96 } else { 160 };
+            args.extend([
+                "-map".into(),
+                if is_mix {
+                    "[mix]".into()
+                } else {
+                    format!("[edit{index}]")
+                },
+                format!("-c:a:{index}"),
+                if webm { "libopus" } else { "aac" }.into(),
+                format!("-b:a:{index}"),
+                format!("{bitrate}k"),
+            ]);
+            // Filtered streams lose their input tags. Setting their tags
+            // explicitly keeps FFmpeg's automatic tag mapping for copies.
+            if let Some(tags) = track["tags"].as_object() {
+                for (key, value) in tags {
+                    if let Some(value) = value.as_str() {
+                        args.extend([format!("-metadata:s:a:{index}"), format!("{key}={value}")]);
+                    }
+                }
+            }
+        } else {
+            args.extend(["-map".into(), format!("0:a:{index}")]);
+        }
+        let dispositions = track["dispositions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("+");
+        args.extend([
+            format!("-disposition:a:{index}"),
+            if dispositions.is_empty() {
+                "0".into()
+            } else {
+                dispositions
+            },
+        ]);
+    }
+    if rebuild_mix {
+        graph.push(format!(
+            "{}amix=inputs={}:normalize=0,{AUDIO_PEAK_LIMITER}[mix]",
+            mix_sources
+                .iter()
+                .map(|i| format!("[mix{i}]"))
+                .collect::<String>(),
+            mix_sources.len(),
+        ));
+    }
+    args.extend(["-filter_complex".into(), graph.join(";")]);
+    if target
+        .extension()
+        .is_some_and(|ext| ext == "mp4" || ext == "mov")
+    {
+        args.extend(["-movflags".into(), "+faststart+use_metadata_tags".into()]);
+    }
+    args.extend(["-y".into(), target.to_string_lossy().into_owned()]);
+    Ok(args)
 }
 pub async fn probe_media_detailed(path: &Path) -> (Option<MediaInfo>, String) {
     match probe_media(path).await {
@@ -396,6 +546,7 @@ pub async fn write_metadata_tags(
 }
 pub fn is_temp_file(name: &str) -> bool {
     name.starts_with(".vice-meta-")
+        || name.starts_with(".vice-levels-")
         || [
             "trim.mp4",
             "wm.mp4",
