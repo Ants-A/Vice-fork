@@ -279,14 +279,10 @@ pub async fn probe_media(path: &Path) -> Result<MediaInfo> {
     })
 }
 
-/// Re-encode changed sources and the compatibility mix. All other streams
-/// are mapped directly so they keep their original compressed samples.
-pub fn audio_level_args(
-    source: &Path,
-    target: &Path,
+fn audio_mix_sources(
     tracks: &[Value],
     levels: &BTreeMap<usize, f64>,
-) -> Result<Vec<String>> {
+) -> Result<(bool, Vec<usize>)> {
     let title = |index: usize| tracks[index]["title"].as_str().unwrap_or("").trim();
     let has_mix = tracks.len() > 2 && title(0).eq_ignore_ascii_case("Mix");
     if levels
@@ -298,20 +294,107 @@ pub fn audio_level_args(
 
     // Recordings with a desktop monitor leave isolated app tracks out of
     // their default mix to avoid playing the same application twice.
-    let has_monitor = (1..tracks.len()).any(|i| {
-        let name = title(i);
-        name == "Device"
-            || name == "default_output"
-            || (name.starts_with("device:") && name.ends_with(".monitor"))
-    });
-    let mix_sources: Vec<_> = (1..tracks.len())
+    let first = usize::from(has_mix);
+    let has_monitor = has_mix
+        && (first..tracks.len()).any(|i| {
+            let name = title(i);
+            name == "Device"
+                || name == "default_output"
+                || (name.starts_with("device:") && name.ends_with(".monitor"))
+        });
+    let mix_sources = (first..tracks.len())
         .filter(|&i| {
-            has_mix
-                && !(has_monitor
-                    && (title(i).starts_with("app:") || title(i).starts_with("app-inverse:")))
+            !(has_monitor && (title(i).starts_with("app:") || title(i).starts_with("app-inverse:")))
         })
         .collect();
-    let rebuild_mix = mix_sources.iter().any(|i| levels.contains_key(i));
+    Ok((has_mix, mix_sources))
+}
+
+fn source_gain(gain: f64) -> String {
+    if gain > 1.0 {
+        format!("volume={gain},{AUDIO_PEAK_LIMITER}")
+    } else {
+        format!("volume={gain}")
+    }
+}
+
+fn align_audio_for_mix(input: &str, index: usize) -> String {
+    format!(
+        "[{input}]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo[mix{index}]"
+    )
+}
+
+fn sum_audio_sources(sources: &[usize]) -> String {
+    let inputs: String = sources.iter().map(|i| format!("[mix{i}]")).collect();
+    format!(
+        "{inputs}amix=inputs={}:normalize=0,{AUDIO_PEAK_LIMITER}[mix]",
+        sources.len()
+    )
+}
+
+/// Render one aligned preview at the same gains and peak limits as the saved mix.
+pub fn audio_preview_args(
+    source: &Path,
+    tracks: &[Value],
+    levels: &BTreeMap<usize, f64>,
+) -> Result<Vec<String>> {
+    let (has_mix, mut sources) = audio_mix_sources(tracks, levels)?;
+    if sources.is_empty() {
+        bail!("no audio sources to preview");
+    }
+    // Let an isolated source be auditioned when it is edited on its own.
+    // Changes to the regular stems preview exactly what the rebuilt mix will play.
+    if has_mix && !sources.iter().any(|index| levels.contains_key(index)) {
+        sources.extend(levels.keys().copied());
+    }
+    let (graph, output, bitrate) = if tracks.len() == 1 {
+        let gain = source_gain(levels.get(&0).copied().unwrap_or(1.0));
+        let channels = tracks[0]["channels"].as_u64().unwrap_or(2).clamp(1, 4);
+        (
+            format!("[0:a:0]{gain},aresample=async=1:first_pts=0[preview]"),
+            "[preview]",
+            160 * channels,
+        )
+    } else {
+        let mut graph = Vec::new();
+        for &index in &sources {
+            let gain = source_gain(levels.get(&index).copied().unwrap_or(1.0));
+            graph.push(format!("[0:a:{index}]{gain}[send{index}]"));
+            graph.push(align_audio_for_mix(&format!("send{index}"), index));
+        }
+        graph.push(sum_audio_sources(&sources));
+        (graph.join(";"), "[mix]", 320)
+    };
+    Ok(vec![
+        "ffmpeg".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-i".into(),
+        source.to_string_lossy().into_owned(),
+        "-filter_complex".into(),
+        graph,
+        "-map".into(),
+        output.into(),
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        format!("{bitrate}k"),
+        "-movflags".into(),
+        "+faststart".into(),
+    ])
+}
+
+/// Re-encode changed sources and the compatibility mix. All other streams
+/// are mapped directly so they keep their original compressed samples.
+pub fn audio_level_args(
+    source: &Path,
+    target: &Path,
+    tracks: &[Value],
+    levels: &BTreeMap<usize, f64>,
+) -> Result<Vec<String>> {
+    let (has_mix, mix_sources) = audio_mix_sources(tracks, levels)?;
+    let rebuild_mix = has_mix && mix_sources.iter().any(|i| levels.contains_key(i));
     let mut graph = Vec::new();
     let mut args = vec![
         "ffmpeg".into(),
@@ -334,24 +417,17 @@ pub fn audio_level_args(
         let gain = levels.get(&index).copied();
         let mix_member = rebuild_mix && mix_sources.contains(&index);
         if gain.is_some() || mix_member {
-            let mut filters = vec![format!("volume={}", gain.unwrap_or(1.0))];
-            if gain.is_some_and(|gain| gain > 1.0) {
-                filters.push(AUDIO_PEAK_LIMITER.into());
-            }
+            let filter = source_gain(gain.unwrap_or(1.0));
             if gain.is_some() && mix_member {
                 graph.push(format!(
-                    "[0:a:{index}]{},asplit=2[edit{index}][send{index}]",
-                    filters.join(",")
+                    "[0:a:{index}]{filter},asplit=2[edit{index}][send{index}]"
                 ));
             } else {
                 let label = if mix_member { "send" } else { "edit" };
-                graph.push(format!(
-                    "[0:a:{index}]{}[{label}{index}]",
-                    filters.join(",")
-                ));
+                graph.push(format!("[0:a:{index}]{filter}[{label}{index}]"));
             }
             if mix_member {
-                graph.push(format!("[send{index}]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo[mix{index}]"));
+                graph.push(align_audio_for_mix(&format!("send{index}"), index));
             }
         }
         let is_mix = index == 0 && rebuild_mix;
@@ -403,14 +479,7 @@ pub fn audio_level_args(
         ]);
     }
     if rebuild_mix {
-        graph.push(format!(
-            "{}amix=inputs={}:normalize=0,{AUDIO_PEAK_LIMITER}[mix]",
-            mix_sources
-                .iter()
-                .map(|i| format!("[mix{i}]"))
-                .collect::<String>(),
-            mix_sources.len(),
-        ));
+        graph.push(sum_audio_sources(&mix_sources));
     }
     args.extend(["-filter_complex".into(), graph.join(";")]);
     if target

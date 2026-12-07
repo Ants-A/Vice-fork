@@ -68,7 +68,7 @@ pub struct AppState {
     pub active_video_streams: std::sync::atomic::AtomicUsize,
     player_request_generation: std::sync::atomic::AtomicU64,
     pub metadata: Mutex<HashMap<PathBuf, (u64, u128, Value)>>,
-    pub media_jobs: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
+    media_jobs: Mutex<HashMap<PathBuf, std::sync::Weak<Mutex<()>>>>,
     pub edits: Mutex<()>,
     pub clip_writing: std::sync::atomic::AtomicBool,
     clip_saves: Mutex<()>,
@@ -76,6 +76,7 @@ pub struct AppState {
     status_cache: std::sync::Mutex<Option<Value>>,
     managed_names: RwLock<crate::media_names::Names>,
     pub transcodes: Semaphore,
+    audio_preview_slots: Semaphore,
     waveform_slots: Semaphore,
     trim_slots: Semaphore,
     trim_locks: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
@@ -353,6 +354,7 @@ impl AppState {
             status_cache: std::sync::Mutex::new(None),
             managed_names: RwLock::new(managed_names),
             transcodes: Semaphore::new(1),
+            audio_preview_slots: Semaphore::new(2),
             waveform_slots: Semaphore::new(1),
             trim_slots: Semaphore::new(2),
             trim_locks: Mutex::new(HashMap::new()),
@@ -714,12 +716,14 @@ impl AppState {
                 .is_some_and(|time| time.elapsed() < Duration::from_millis(200))
     }
     async fn cache_lock(&self, path: &FsPath) -> Arc<Mutex<()>> {
-        self.media_jobs
-            .lock()
-            .await
-            .entry(path.into())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        let mut jobs = self.media_jobs.lock().await;
+        jobs.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = jobs.get(path).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        jobs.insert(path.into(), Arc::downgrade(&lock));
+        lock
     }
     async fn invalidate_media(&self, path: &FsPath) {
         self.invalidate_media_caches(path, true).await;
@@ -735,7 +739,14 @@ impl AppState {
         Self::remove_cached_media(&cache_prefix(path), false, discard_discord).await;
     }
     async fn remove_cached_media(prefix: &str, exact_revision: bool, discard_discord: bool) {
-        for dir in ["thumbs", "proxies", "audio", "waveforms", "discord"] {
+        for dir in [
+            "thumbs",
+            "proxies",
+            "audio",
+            "audio-previews",
+            "waveforms",
+            "discord",
+        ] {
             if dir == "discord" && !discard_discord {
                 continue;
             }
@@ -1936,7 +1947,9 @@ async fn cached_media(
     {
         return Ok(target);
     }
-    let _slot = if transcode {
+    let _slot = if kind == "audio-previews" {
+        s.audio_preview_slots.acquire().await?
+    } else if transcode {
         s.transcodes.acquire().await?
     } else {
         // Queue cold visible thumbnails instead of rejecting every request
@@ -1976,8 +1989,39 @@ async fn cached_media(
     tokio::fs::rename(&tmp.0, &target).await?;
     if kind == "discord" {
         remember_validated_discord(s, &target).await?;
+    } else if kind == "audio-previews" {
+        prune_audio_previews(&target).await;
     }
     Ok(target)
+}
+
+// Keep recent mixes available for range requests and repeated adjustments.
+async fn prune_audio_previews(current: &FsPath) {
+    const KEEP_OTHER_PREVIEWS: usize = 7;
+    let Some(directory) = current.parent() else {
+        return;
+    };
+    let Ok(mut entries) = tokio::fs::read_dir(directory).await else {
+        return;
+    };
+    let mut completed = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if entry.file_name().to_string_lossy().starts_with('.') || entry.path() == current {
+            continue;
+        }
+        if let Ok(metadata) = entry.metadata().await
+            && metadata.is_file()
+        {
+            completed.push((
+                metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                entry.path(),
+            ));
+        }
+    }
+    completed.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
+    for (_, path) in completed.into_iter().skip(KEEP_OTHER_PREVIEWS) {
+        let _ = tokio::fs::remove_file(path).await;
+    }
 }
 
 async fn run_preview_process(
@@ -2950,6 +2994,7 @@ async fn media_api(
         ("POST", ["audio-levels"]) if !image => {
             save_clip_audio_levels(&s, slug, &path, &body).await
         }
+        ("GET", ["audio-preview"]) if !image => clip_audio_preview(&s, &path, query, headers).await,
         ("GET", ["waveform", index]) if !image => {
             let index: usize = index.parse().map_err(|_| bad("invalid audio track"))?;
             let meta = s.meta(&path).await;
@@ -3019,11 +3064,8 @@ async fn media_api(
     }
 }
 
-async fn save_clip_audio_levels(s: &Shared, slug: &str, path: &FsPath, body: &Value) -> ApiResult {
-    let revision = body["revision"]
-        .as_str()
-        .ok_or_else(|| bad("clip revision is required"))?;
-    let requested = body["levels"]
+fn requested_audio_levels(value: &Value) -> Result<BTreeMap<usize, f64>, ApiError> {
+    let requested = value
         .as_object()
         .ok_or_else(|| bad("audio levels are required"))?;
     let mut levels = BTreeMap::new();
@@ -3041,6 +3083,56 @@ async fn save_clip_audio_levels(s: &Shared, slug: &str, path: &FsPath, body: &Va
             levels.insert(index, gain);
         }
     }
+    Ok(levels)
+}
+
+async fn clip_audio_preview(
+    s: &Shared,
+    path: &FsPath,
+    query: &str,
+    headers: &HeaderMap,
+) -> ApiResult {
+    use sha2::{Digest, Sha256};
+    let param = |name| {
+        query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find_map(|(key, value)| (key == name).then_some(value))
+    };
+    let identity = s.identity(path).await.ok_or_else(missing)?;
+    if param("v") != Some(video_revision(identity).as_str()) {
+        return Err(bad("the clip changed before audio could be previewed"));
+    }
+    let levels = param("levels").ok_or_else(|| bad("audio levels are required"))?;
+    let levels = percent_encoding::percent_decode_str(levels)
+        .decode_utf8()
+        .map_err(|_| bad("invalid audio levels"))?;
+    let requested = serde_json::from_str(&levels).map_err(|_| bad("invalid audio levels"))?;
+    let levels = requested_audio_levels(&requested)?;
+    let meta = s.meta(path).await;
+    let tracks = meta["audio_tracks"]
+        .as_array()
+        .ok_or_else(|| bad("no audio sources to preview"))?;
+    let args = media::audio_preview_args(path, tracks, &levels)
+        .map_err(|error| bad(&error.to_string()))?;
+    let suffix = format!(
+        "-{:x}",
+        Sha256::digest(serde_json::to_vec(&levels).map_err(anyhow::Error::from)?)
+    );
+    let output = cached_media(s, path, "audio-previews", "m4a", &suffix, args, 600, true).await?;
+    if s.identity(path).await != Some(identity) {
+        return Err(bad("the clip changed while audio was being previewed"));
+    }
+    let mut request = Request::new(Body::empty());
+    *request.headers_mut() = headers.clone();
+    file(output, request).await
+}
+
+async fn save_clip_audio_levels(s: &Shared, slug: &str, path: &FsPath, body: &Value) -> ApiResult {
+    let revision = body["revision"]
+        .as_str()
+        .ok_or_else(|| bad("clip revision is required"))?;
+    let levels = requested_audio_levels(&body["levels"])?;
     if levels.is_empty() {
         return Err(bad("no audio levels changed"));
     }
@@ -4302,7 +4394,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn save_audio_levels_rewrites_clip_and_refreshes_default_mix() {
+    async fn audio_level_preview_matches_saved_mix_without_changing_original() {
         if !crate::recorder::has_program("ffmpeg") || !crate::recorder::has_program("ffprobe") {
             return;
         }
@@ -4374,7 +4466,7 @@ mod tests {
             assert!(result.status.success());
             result.stdout
         };
-        let rms = |stream: &str| {
+        let decode = |path: &FsPath, stream: &str| {
             let result = run(&[
                 "-i",
                 path.to_str().unwrap(),
@@ -4391,7 +4483,11 @@ mod tests {
                 "-",
             ]);
             assert!(result.status.success());
-            let (samples, tail) = result.stdout.as_chunks::<4>();
+            result.stdout
+        };
+        let rms = |stream: &str| {
+            let pcm = decode(&path, stream);
+            let (samples, tail) = pcm.as_chunks::<4>();
             assert!(tail.is_empty());
             (samples
                 .iter()
@@ -4416,11 +4512,32 @@ mod tests {
             .write()
             .await
             .insert(path.clone(), identity);
+        let query = format!("v={}&levels=%7B%221%22%3A4%7D", video_revision(identity));
+        let response = clip_audio_preview(&state, &path, &query, &HeaderMap::new())
+            .await
+            .unwrap_or_else(|error| panic!("preview failed: {error:?}"));
+        assert_eq!(response.status(), StatusCode::OK);
+        let preview = dir.path().join("preview.m4a");
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        std::fs::write(&preview, body).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::RANGE, "bytes=0-63".parse().unwrap());
+        let response = clip_audio_preview(&state, &path, &query, &headers)
+            .await
+            .unwrap_or_else(|error| panic!("preview range failed: {error:?}"));
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(media::FileIdentity::read(&path).unwrap(), identity);
         let request = json!({"revision":video_revision(identity), "levels":{"1":4}});
         let saved = save_clip_audio_levels(&state, "clip", &path, &request).await;
         assert!(saved.is_ok(), "{:?}", saved.err());
         assert_eq!(packet_hash("0:v"), video);
         assert_eq!(packet_hash("0:a:2"), mic);
+        assert!(
+            decode(&preview, "0:a:0") == decode(&path, "0:a:0"),
+            "preview and saved mix differ"
+        );
         assert!((rms("0:a:1") / device_rms - 4.0).abs() < 0.1);
         assert!(rms("0:a:0") > mix_rms * 2.5);
         let info = media::probe_media(&path).await.unwrap();
@@ -4434,6 +4551,11 @@ mod tests {
         let updated = media::FileIdentity::read(&path).unwrap();
         assert_eq!(updated.mtime_ns, identity.mtime_ns);
         assert_ne!(video_revision(updated), video_revision(identity));
+        assert!(
+            clip_audio_preview(&state, &path, &query, &HeaderMap::new())
+                .await
+                .is_err()
+        );
         assert!(
             save_clip_audio_levels(&state, "clip", &path, &request)
                 .await

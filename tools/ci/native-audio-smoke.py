@@ -14,17 +14,14 @@ level = int(os.environ.get('VICE_TEST_LEVEL', '100'))
 rapid = os.environ.get('VICE_TEST_RAPID') == '1'
 manager = WebKit2.UserContentManager()
 instrument = """
-const originalGain = AudioContext.prototype.createGain;
-AudioContext.prototype.createGain = function() {
-  const gain = originalGain.call(this), connect = gain.connect.bind(gain);
-  const analyser = this.createAnalyser(); analyser.fftSize = 2048;
-  gain.connect = function(destination) {
-    connect(analyser); analyser.connect(destination);
-    window.testAnalyser = analyser; window.testGain = gain;
-    return destination;
-  };
-  return gain;
-};
+const mediaSrc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+  ...mediaSrc,
+  set(src) {
+    if (this instanceof HTMLAudioElement && src.includes('/audio-preview?')) window.testPreview = this;
+    mediaSrc.set.call(this, src);
+  }
+});
 localStorage.setItem('vice_tutorial_shown', '1');
 localStorage.setItem('vice_whats_new_seen', '2.17.0');
 localStorage.setItem('vice-muted', '0');
@@ -80,10 +77,9 @@ script = r'''(() => {
     }
   }
   if (s.stage === 3 && video) {
-    const data = new Float32Array(2048);
-    window.testAnalyser?.getFloatTimeDomainData(data);
-    s.samples.push({time: video.currentTime, rms: Math.sqrt(data.reduce((sum, x) => sum + x*x, 0) / data.length)});
-    s.gain = window.testGain?.gain.value;
+    const audio = window.testPreview;
+    s.samples.push({time: video.currentTime, preview: !!audio && !audio.paused && !audio.muted && video.muted,
+      rate: audio?.playbackRate, drift: audio && Math.abs(audio.currentTime - video.currentTime)});
     s.rangeValue = document.querySelector('.viewer-source-percent input')?.value;
     s.percentValue = document.querySelector('.viewer-source-percent input')?.value;
     if (performance.now() - s.started > 7000) s.stage = 4;
@@ -123,8 +119,10 @@ window.destroy()
 print(json.dumps(result))
 samples = result.get('samples', [])
 frozen = sum(b['time'] - a['time'] < .05 for a, b in zip(samples, samples[1:]))
-gain_ok = level != 400 or rapid or (result.get('gain') == 4 and sum(x['rms'] > .01 for x in samples[3:]) >= len(samples[3:]) * .9)
+steady = samples[8:]
+preview_ok = (sum(x.get('preview') and x.get('rate') == 1 and x.get('drift', 1) < .35 for x in steady) >= len(steady) * .9
+              if level == 400 and not rapid else not any(x.get('preview') for x in steady))
 expected = '99' if rapid else str(level)
 wave = result.get('waveform', {})
 seek = result.get('seek', {})
-sys.exit(0 if seek.get('paused') and seek.get('offset', 99) < 2 and seek.get('color') == 'rgb(255, 255, 255)' and seek.get('fill') == seek.get('accent') and seek.get('background', '').startswith('linear-gradient(') and wave.get('stroke') == 'rgb(0, 0, 0)' and result.get('rangeValue') == expected and result.get('percentValue') == expected and wave.get('bars') == 160 and wave.get('width', 0) > 100 and wave.get('height', 0) > 0 and result.get('stage') == 4 and len(samples) >= 10 and frozen <= 1 and gain_ok else 1)
+sys.exit(0 if seek.get('paused') and seek.get('offset', 99) < 2 and seek.get('color') == 'rgb(255, 255, 255)' and seek.get('fill') == seek.get('accent') and seek.get('background', '').startswith('linear-gradient(') and wave.get('stroke') == 'rgb(0, 0, 0)' and result.get('rangeValue') == expected and result.get('percentValue') == expected and wave.get('bars') == 160 and wave.get('width', 0) > 100 and wave.get('height', 0) > 0 and result.get('stage') == 4 and len(samples) >= 10 and frozen <= 1 and preview_ok else 1)

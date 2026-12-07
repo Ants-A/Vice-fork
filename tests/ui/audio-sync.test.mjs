@@ -4,17 +4,16 @@ import {readFile} from 'node:fs/promises';
 import {stripTypeScriptTypes} from 'node:module';
 
 const source = stripTypeScriptTypes(await readFile(new URL('../../ui-src/lib/audioSync.ts', import.meta.url), 'utf8'));
-const {audioSync} = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
+const {previewNeedsSeek} = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
 
-test('moderate drift is corrected gradually without repeated seeks', () => {
-  assert.equal(audioSync(10, 9.8, 1, false).seek, null);
-  assert(Math.abs(audioSync(10, 9.8, 1, false).rate - 1.04) < 1e-10);
-  assert(Math.abs(audioSync(10, 10.2, 1, false).rate - 0.96) < 1e-10);
-  assert.deepEqual(audioSync(10, 9.98, 1, false), {seek: null, rate: 1});
+test('ordinary playback tolerates small drift and spaces out corrections', () => {
+  assert.equal(previewNeedsSeek(0.2, false, 2000), false);
+  assert.equal(previewNeedsSeek(-0.2, false, 2000), false);
+  assert.equal(previewNeedsSeek(0.5, false, 100), false);
+  assert.equal(previewNeedsSeek(-0.5, false, 2000), true);
 });
 
-test('large jumps seek once, never restart an in-flight seek', () => {
-  assert.equal(audioSync(10, 7, 1, false).seek, 10);
-  assert.equal(audioSync(10, 7, 1, true).seek, null);
-  assert.equal(audioSync(10, 7, 1.5, false).rate, 1.5);
+test('a user-initiated seek immediately aligns the preview when needed', () => {
+  assert.equal(previewNeedsSeek(-0.1, true, 10), true);
+  assert.equal(previewNeedsSeek(0.02, true, Infinity), false);
 });

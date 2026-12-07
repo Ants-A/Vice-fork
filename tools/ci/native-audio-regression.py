@@ -45,6 +45,7 @@ with tempfile.TemporaryDirectory(prefix='vice-native-audio-') as tmp:
             if time.monotonic() > deadline:
                 raise RuntimeError('private null sink did not become available')
             time.sleep(.1)
+        normal_rms = None
         for level, rapid in ((99, False), (100, False), (400, False), (400, True)):
             capture = root / f'{level}.raw'
             with capture.open('wb') as output:
@@ -71,6 +72,13 @@ with tempfile.TemporaryDirectory(prefix='vice-native-audio-') as tmp:
                 longest = max(longest, current)
             if longest < 70:
                 raise RuntimeError(f'{level}%: null sink did not receive seven continuous seconds of synthetic audio (longest {longest / 10:.1f}s)')
+            steady_rms = sorted(rms)[int(len(rms) * .9)]
+            if level == 100:
+                normal_rms = steady_rms
+            elif level == 400 and not rapid:
+                gain = steady_rms / normal_rms
+                if not 3.8 <= gain <= 4.2:
+                    raise RuntimeError(f'{level}%: expected 4× gain in the native preview, measured {gain:.2f}×')
             print(f'{"400→99% rapid" if rapid else str(level) + "%"}: {len(playback["samples"])} video-clock samples, {longest / 10:.1f}s continuous synthetic audio')
     finally:
         for process in reversed(processes):
