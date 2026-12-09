@@ -35,7 +35,36 @@ async fn daemon_api_media_lifecycle_and_public_isolation() {
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(root.join("clips/test.mp4"), b"test-video-data").unwrap();
     let image_bytes = vec![0xa5; 256 * 1024];
-    std::fs::write(root.join("images/test.jpg"), &image_bytes).unwrap();
+    std::fs::write(root.join("images/test.png"), &image_bytes).unwrap();
+    let jpeg = root.join("images/Test with spaces.JPG");
+    let original_jpeg = if Command::new("ffmpeg").arg("-version").output().is_ok() {
+        let output = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=32x24:rate=1",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "mjpeg",
+                "-threads",
+                "1",
+            ])
+            .arg(&jpeg)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Some(std::fs::read(&jpeg).unwrap())
+    } else {
+        None
+    };
     for (name, script) in [
         (
             "systemctl",
@@ -43,7 +72,7 @@ async fn daemon_api_media_lifecycle_and_public_isolation() {
         ),
         (
             "wl-copy",
-            "#!/bin/sh\n[ \"$WAYLAND_DISPLAY\" = wayland-current ] || { echo 'display disconnected' >&2; exit 1; }\n[ \"$*\" = '--type image/jpeg' ] || exit 1\ncat > \"$XDG_RUNTIME_DIR/copied-image\"\n",
+            "#!/bin/sh\n[ \"$WAYLAND_DISPLAY\" = wayland-current ] || { echo 'display disconnected' >&2; exit 1; }\n[ \"$*\" = '--type image/png' ] || exit 1\ncat > \"$XDG_RUNTIME_DIR/copied-image\"\n",
         ),
     ] {
         let helper = root.join("bin").join(name);
@@ -129,7 +158,13 @@ async fn daemon_api_media_lifecycle_and_public_isolation() {
         .json()
         .await
         .unwrap();
-    let slug = images["images"][0]["slug"].as_str().unwrap();
+    let images = images["images"].as_array().unwrap();
+    let slug = images
+        .iter()
+        .find(|image| image["name"] == "test.png")
+        .unwrap()["slug"]
+        .as_str()
+        .unwrap();
     let copy_url = format!("{base}/api/images/{slug}/copy");
     let failure = client.post(&copy_url).send().await.unwrap();
     assert_eq!(failure.status(), 400);
@@ -148,6 +183,29 @@ async fn daemon_api_media_lifecycle_and_public_isolation() {
         std::fs::read(root.join("run/copied-image")).unwrap(),
         image_bytes
     );
+    if let Some(original_jpeg) = original_jpeg {
+        let slug = images
+            .iter()
+            .find(|image| image["name"] == "Test with spaces.JPG")
+            .unwrap()["slug"]
+            .as_str()
+            .unwrap();
+        let slug = percent_encoding::utf8_percent_encode(slug, percent_encoding::NON_ALPHANUMERIC);
+        let response = client
+            .post(format!("{base}/api/images/{slug}/copy"))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "{}",
+            response.text().await.unwrap()
+        );
+        let png = std::fs::read(root.join("run/copied-image")).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&png[16..24], &[0, 0, 0, 32, 0, 0, 0, 24]);
+        assert_eq!(std::fs::read(jpeg).unwrap(), original_jpeg);
+    }
     let clips: Value = client
         .get(format!("{base}/api/clips"))
         .send()

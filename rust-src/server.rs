@@ -2988,11 +2988,11 @@ async fn media_api(
             }
         }
         ("POST", ["copy"]) if image => {
-            let format = s.media_format(&path).await;
-            let mime = crate::media_names::mime(&format)
-                .filter(|mime| mime.starts_with("image/"))
-                .ok_or_else(|| bad("unsupported clipboard image format"))?;
-            clipboard(&path, Some(mime)).await?;
+            match s.media_format(&path).await.as_str() {
+                "jpg" | "jpeg" => copy_jpeg_as_png(&path).await?,
+                "png" => clipboard(&path, Some("image/png")).await?,
+                _ => return Err(bad("unsupported clipboard image format")),
+            }
             ok(json!({"ok":true}))
         }
         ("POST", ["audio-levels"]) if !image => {
@@ -3220,6 +3220,48 @@ pub fn unique_path(dir: &FsPath, base: &str, ext: &str) -> PathBuf {
     }
     unreachable!()
 }
+async fn copy_jpeg_as_png(path: &FsPath) -> Result<()> {
+    // Some paste targets only accept image/png. Convert the clipboard payload
+    // once so retries can reuse it without changing the library image.
+    let png = tempfile::NamedTempFile::new()?;
+    let mut ffmpeg = Command::new("ffmpeg");
+    ffmpeg
+        .args(["-nostdin", "-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-map",
+            "0:v:0",
+            "-frames:v",
+            "1",
+            "-c:v",
+            "png",
+            "-threads",
+            "1",
+            "-f",
+            "image2pipe",
+            "pipe:1",
+        ])
+        .stdout(png.reopen()?)
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = ffmpeg
+        .spawn()
+        .context("could not start FFmpeg for the clipboard")?;
+    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .context("JPEG clipboard conversion timed out")??;
+    if !output.status.success() {
+        bail!(
+            "could not convert JPEG for the clipboard: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    if png.as_file().metadata()?.len() == 0 {
+        bail!("JPEG clipboard conversion produced no image");
+    }
+    clipboard(png.path(), Some("image/png")).await
+}
+
 async fn clipboard(path: &FsPath, image_mime: Option<&str>) -> Result<()> {
     let inherited = runtime::runtime_env_snapshot();
     let error = match run_clipboard(path, image_mime, &inherited).await {
