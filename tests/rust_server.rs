@@ -34,6 +34,22 @@ async fn daemon_api_media_lifecycle_and_public_isolation() {
     .unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(root.join("clips/test.mp4"), b"test-video-data").unwrap();
+    let image_bytes = vec![0xa5; 256 * 1024];
+    std::fs::write(root.join("images/test.jpg"), &image_bytes).unwrap();
+    for (name, script) in [
+        (
+            "systemctl",
+            "#!/bin/sh\n[ \"$*\" = '--user show-environment' ] || exit 1\ncat \"$XDG_RUNTIME_DIR/session-env\"\n",
+        ),
+        (
+            "wl-copy",
+            "#!/bin/sh\n[ \"$WAYLAND_DISPLAY\" = wayland-current ] || { echo 'display disconnected' >&2; exit 1; }\n[ \"$*\" = '--type image/jpeg' ] || exit 1\ncat > \"$XDG_RUNTIME_DIR/copied-image\"\n",
+        ),
+    ] {
+        let helper = root.join("bin").join(name);
+        std::fs::write(&helper, script).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let mut cfg = vice::config::Config::default();
     let port = free_port();
     let public_port = free_port();
@@ -56,6 +72,7 @@ async fn daemon_api_media_lifecycle_and_public_isolation() {
         .env("VICE_DATA_DIR", root.join("data"))
         .env("VICE_CACHE_DIR", root.join("cache"))
         .env("XDG_RUNTIME_DIR", root.join("run"))
+        .env("WAYLAND_DISPLAY", "wayland-stale")
         .env(
             "PATH",
             format!("{}:/usr/bin:/bin", root.join("bin").display()),
@@ -104,6 +121,33 @@ async fn daemon_api_media_lifecycle_and_public_isolation() {
     assert_eq!(status["recording"], false);
     assert_eq!(status["ready"], false);
     assert_eq!(status["gsr"]["source"], "native");
+    let images: Value = client
+        .get(format!("{base}/api/images"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let slug = images["images"][0]["slug"].as_str().unwrap();
+    let copy_url = format!("{base}/api/images/{slug}/copy");
+    let failure = client.post(&copy_url).send().await.unwrap();
+    assert_eq!(failure.status(), 400);
+    let failure = failure.text().await.unwrap();
+    assert!(failure.contains("display disconnected"), "{failure}");
+
+    std::fs::write(
+        root.join("run/session-env"),
+        "WAYLAND_DISPLAY=wayland-current\n",
+    )
+    .unwrap();
+    let copied = client.post(&copy_url).send().await.unwrap();
+    let status = copied.status();
+    assert!(status.is_success(), "{}", copied.text().await.unwrap());
+    assert_eq!(
+        std::fs::read(root.join("run/copied-image")).unwrap(),
+        image_bytes
+    );
     let clips: Value = client
         .get(format!("{base}/api/clips"))
         .send()

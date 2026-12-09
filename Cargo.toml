@@ -48,8 +48,6 @@ wry = { version = "0.55", optional = true }
 tao = { version = "0.34", optional = true }
 cairo-rs = { version = "0.18", features = ["png"], optional = true }
 gtk = { version = "0.18", optional = true }
-
-[dev-dependencies]
 tempfile = "3"
 
 [profile.release]

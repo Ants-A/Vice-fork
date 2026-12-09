@@ -2947,7 +2947,7 @@ async fn media_api(
             s.saved(&out, true).await?;
             let mut value = s.image_json(&s.media_id(&out, true).await, &out).await;
             value["ok"] = json!(true);
-            value["copied"] = json!(clipboard(&out, true).await.is_ok());
+            value["copied"] = json!(clipboard(&out, Some("image/png")).await.is_ok());
             ok(value)
         }
         ("POST", ["annotate"]) if image => {
@@ -2979,7 +2979,7 @@ async fn media_api(
                 path
             };
             if method == Method::POST {
-                clipboard(&copy, false).await?;
+                clipboard(&copy, None).await?;
                 ok(json!({"ok":true}))
             } else {
                 ok(
@@ -2988,7 +2988,11 @@ async fn media_api(
             }
         }
         ("POST", ["copy"]) if image => {
-            clipboard(&path, true).await?;
+            let format = s.media_format(&path).await;
+            let mime = crate::media_names::mime(&format)
+                .filter(|mime| mime.starts_with("image/"))
+                .ok_or_else(|| bad("unsupported clipboard image format"))?;
+            clipboard(&path, Some(mime)).await?;
             ok(json!({"ok":true}))
         }
         ("POST", ["audio-levels"]) if !image => {
@@ -3216,54 +3220,111 @@ pub fn unique_path(dir: &FsPath, base: &str, ext: &str) -> PathBuf {
     }
     unreachable!()
 }
-async fn clipboard(path: &FsPath, image: bool) -> Result<()> {
-    use tokio::io::AsyncWriteExt;
-    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-    let args: Vec<&str> = match (wayland, image) {
-        (true, true) => vec!["wl-copy", "--type", "image/png"],
-        (true, false) => vec!["wl-copy", "--type", "text/uri-list"],
-        (false, true) => vec!["xclip", "-selection", "clipboard", "-t", "image/png", "-i"],
-        (false, false) => vec![
-            "xclip",
-            "-selection",
-            "clipboard",
-            "-t",
-            "text/uri-list",
-            "-i",
-        ],
+async fn clipboard(path: &FsPath, image_mime: Option<&str>) -> Result<()> {
+    let inherited = runtime::runtime_env_snapshot();
+    let error = match run_clipboard(path, image_mime, &inherited).await {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
     };
-    let mut child = Command::new(args[0])
-        .args(&args[1..])
-        .stdin(std::process::Stdio::piped())
-        // Clipboard tools fork a background owner which inherits open pipes.
-        // Waiting for stderr EOF waits on that owner for the clipboard lifetime.
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .context("Install wl-clipboard (Wayland) or xclip (X11) to use the clipboard")?;
-    let payload = if image {
-        tokio::fs::read(path).await?
+
+    // The service can start before login, and the compositor can restart while
+    // Vice is running. Refresh the helper's environment without changing ours.
+    let mut current = inherited.clone();
+    let session = tokio::task::spawn_blocking(runtime::user_systemd_env_snapshot).await?;
+    if session.contains_key("WAYLAND_DISPLAY") || session.contains_key("DISPLAY") {
+        for key in [
+            "WAYLAND_DISPLAY",
+            "DISPLAY",
+            "XAUTHORITY",
+            "XDG_RUNTIME_DIR",
+        ] {
+            if let Some(value) = session.get(key) {
+                current.insert(key.into(), value.clone());
+            } else if key != "XDG_RUNTIME_DIR" {
+                current.remove(key);
+            }
+        }
+        if current != inherited {
+            return run_clipboard(path, image_mime, &current).await;
+        }
+    }
+    Err(error)
+}
+
+async fn run_clipboard(
+    path: &FsPath,
+    image_mime: Option<&str>,
+    environment: &BTreeMap<String, String>,
+) -> Result<()> {
+    use std::io::{Read, Seek, Write};
+
+    let mime = image_mime.unwrap_or("text/uri-list");
+    let mut command = if environment
+        .get("WAYLAND_DISPLAY")
+        .is_some_and(|v| !v.is_empty())
+    {
+        let mut command = Command::new("wl-copy");
+        command.args(["--type", mime]);
+        command
     } else {
-        format!(
+        let mut command = Command::new("xclip");
+        command.args(["-selection", "clipboard", "-t", mime, "-i"]);
+        command
+    };
+
+    let input = if image_mime.is_some() {
+        tokio::fs::File::open(path).await?.into_std().await
+    } else {
+        let mut input = tempfile::tempfile()?;
+        write!(
+            input,
             "file://{}\r\n",
             percent_encoding::utf8_percent_encode(&path.to_string_lossy(), FILE_URI_ENCODE)
-        )
-        .into_bytes()
+        )?;
+        input.rewind()?;
+        input
     };
-    child
-        .stdin
-        .take()
-        .context("clipboard stdin")?
-        .write_all(&payload)
-        .await?;
+    // Clipboard tools fork a background owner. Regular files avoid pipe EOF
+    // waits and let us read diagnostics if the launcher fails.
+    let mut stderr = tempfile::tempfile()?;
+    for key in [
+        "WAYLAND_DISPLAY",
+        "DISPLAY",
+        "XAUTHORITY",
+        "XDG_RUNTIME_DIR",
+    ] {
+        match environment.get(key).filter(|v| !v.is_empty()) {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        };
+    }
+    let program = command
+        .as_std()
+        .get_program()
+        .to_string_lossy()
+        .into_owned();
+    let mut child = command
+        .stdin(input)
+        .stdout(std::process::Stdio::null())
+        .stderr(stderr.try_clone()?)
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| {
+            format!("could not start {program}; install wl-clipboard (Wayland) or xclip (X11)")
+        })?;
     let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
         .await
-        .context("clipboard tool did not finish")??;
+        .with_context(|| format!("{program} did not finish"))??;
     if !status.success() {
-        bail!(
-            "clipboard tool exited with {status}; check that your desktop clipboard is available"
-        );
+        stderr.rewind()?;
+        let mut diagnostics = Vec::new();
+        stderr.take(4096).read_to_end(&mut diagnostics)?;
+        let diagnostics = String::from_utf8_lossy(&diagnostics);
+        let diagnostics = diagnostics.trim();
+        if diagnostics.is_empty() {
+            bail!("{program} exited with {status}; check that your desktop clipboard is available");
+        }
+        bail!("{program} exited with {status}: {diagnostics}");
     }
     Ok(())
 }
