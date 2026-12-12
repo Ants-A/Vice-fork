@@ -266,6 +266,8 @@ fn scan_indexed_until(
     }
     if stop() { None } else { Some((result, identities)) }
 }
+const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "avif"];
+
 impl AppState {
     pub fn new(cfg: Config) -> Shared {
         let (events, _) = broadcast::channel(256);
@@ -279,7 +281,7 @@ impl AppState {
         );
         let images_scan = scan_indexed_until(
             &runtime::resolve_path(&cfg.output.image_directory),
-            &["png", "jpg", "jpeg"],
+            IMAGE_EXTENSIONS,
             true,
             || false,
         );
@@ -397,7 +399,7 @@ impl AppState {
             let mut clips =
                 scan_indexed_until(&directories.0, &["mp4", "mkv", "mov", "webm"], true, stop);
             let mut images =
-                scan_indexed_until(&directories.1, &["png", "jpg", "jpeg"], true, stop);
+                scan_indexed_until(&directories.1, IMAGE_EXTENSIONS, true, stop);
             if stop() {
                 return None;
             }
@@ -2989,7 +2991,7 @@ async fn media_api(
         }
         ("POST", ["copy"]) if image => {
             match s.media_format(&path).await.as_str() {
-                "jpg" | "jpeg" => copy_jpeg_as_png(&path).await?,
+                "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "avif" => copy_image_as_png(&path).await?,
                 "png" => clipboard(&path, Some("image/png")).await?,
                 _ => return Err(bad("unsupported clipboard image format")),
             }
@@ -3220,7 +3222,7 @@ pub fn unique_path(dir: &FsPath, base: &str, ext: &str) -> PathBuf {
     }
     unreachable!()
 }
-async fn copy_jpeg_as_png(path: &FsPath) -> Result<()> {
+async fn copy_image_as_png(path: &FsPath) -> Result<()> {
     // Some paste targets only accept image/png. Convert the clipboard payload
     // once so retries can reuse it without changing the library image.
     let png = tempfile::NamedTempFile::new()?;
@@ -3249,15 +3251,15 @@ async fn copy_jpeg_as_png(path: &FsPath) -> Result<()> {
         .context("could not start FFmpeg for the clipboard")?;
     let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
         .await
-        .context("JPEG clipboard conversion timed out")??;
+        .context("image clipboard conversion timed out")??;
     if !output.status.success() {
         bail!(
-            "could not convert JPEG for the clipboard: {}",
+            "could not convert image for the clipboard: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
     if png.as_file().metadata()?.len() == 0 {
-        bail!("JPEG clipboard conversion produced no image");
+        bail!("image clipboard conversion produced no image");
     }
     clipboard(png.path(), Some("image/png")).await
 }

@@ -213,7 +213,7 @@ export function clipTitle(clip: Clip): string {
 }
 
 export function imageTitle(image: Image): string {
-  return image.name.replace(/\.(png|jpe?g)$/i, '');
+  return image.name.replace(/\.(png|jpe?g|webp|gif|bmp|avif)$/i, '');
 }
 
 /**

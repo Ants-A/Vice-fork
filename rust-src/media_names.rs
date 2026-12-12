@@ -141,6 +141,10 @@ pub fn mime(format: &str) -> Option<&'static str> {
         "webm" => Some("video/webm"),
         "png" => Some("image/png"),
         "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "bmp" => Some("image/bmp"),
+        "avif" => Some("image/avif"),
         _ => None,
     }
 }

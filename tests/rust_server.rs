@@ -36,6 +36,14 @@ async fn daemon_api_media_lifecycle_and_public_isolation() {
     std::fs::write(root.join("clips/test.mp4"), b"test-video-data").unwrap();
     let image_bytes = vec![0xa5; 256 * 1024];
     std::fs::write(root.join("images/test.png"), &image_bytes).unwrap();
+    for (name, _) in [
+        ("photo.WEBP", "image/webp"),
+        ("motion.GIF", "image/gif"),
+        ("bitmap.BMP", "image/bmp"),
+        ("modern.AVIF", "image/avif"),
+    ] {
+        std::fs::write(root.join("images").join(name), b"fixture-image-bytes").unwrap();
+    }
     let jpeg = root.join("images/Test with spaces.JPG");
     let original_jpeg = if Command::new("ffmpeg").arg("-version").output().is_ok() {
         let output = Command::new("ffmpeg")
@@ -62,6 +70,24 @@ async fn daemon_api_media_lifecycle_and_public_isolation() {
             String::from_utf8_lossy(&output.stderr)
         );
         Some(std::fs::read(&jpeg).unwrap())
+    } else {
+        None
+    };
+    let bitmap = root.join("images/clipboard.BMP");
+    let original_bitmap = if original_jpeg.is_some() {
+        let output = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&jpeg)
+            .args(["-frames:v", "1"])
+            .arg(&bitmap)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Some(std::fs::read(&bitmap).unwrap())
     } else {
         None
     };
@@ -104,7 +130,11 @@ async fn daemon_api_media_lifecycle_and_public_isolation() {
         .env("WAYLAND_DISPLAY", "wayland-stale")
         .env(
             "PATH",
-            format!("{}:/usr/bin:/bin", root.join("bin").display()),
+            format!(
+                "{}:{}",
+                root.join("bin").display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
         )
         .stdout(Stdio::null())
         .stderr(log)
@@ -159,6 +189,22 @@ async fn daemon_api_media_lifecycle_and_public_isolation() {
         .await
         .unwrap();
     let images = images["images"].as_array().unwrap();
+    for (name, mime) in [
+        ("photo.WEBP", "image/webp"),
+        ("motion.GIF", "image/gif"),
+        ("bitmap.BMP", "image/bmp"),
+        ("modern.AVIF", "image/avif"),
+    ] {
+        let image = images
+            .iter()
+            .find(|image| image["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name} in library"));
+        let url = image["image_url"].as_str().unwrap();
+        let response = client.get(format!("{base}{url}")).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-type"], mime);
+        assert_eq!(response.bytes().await.unwrap(), &b"fixture-image-bytes"[..]);
+    }
     let slug = images
         .iter()
         .find(|image| image["name"] == "test.png")
@@ -205,6 +251,28 @@ async fn daemon_api_media_lifecycle_and_public_isolation() {
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
         assert_eq!(&png[16..24], &[0, 0, 0, 32, 0, 0, 0, 24]);
         assert_eq!(std::fs::read(jpeg).unwrap(), original_jpeg);
+    }
+    if let Some(original_bitmap) = original_bitmap {
+        let slug = images
+            .iter()
+            .find(|image| image["name"] == "clipboard.BMP")
+            .unwrap()["slug"]
+            .as_str()
+            .unwrap();
+        let response = client
+            .post(format!("{base}/api/images/{slug}/copy"))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "{}",
+            response.text().await.unwrap()
+        );
+        let png = std::fs::read(root.join("run/copied-image")).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&png[16..24], &[0, 0, 0, 32, 0, 0, 0, 24]);
+        assert_eq!(std::fs::read(bitmap).unwrap(), original_bitmap);
     }
     let clips: Value = client
         .get(format!("{base}/api/clips"))
