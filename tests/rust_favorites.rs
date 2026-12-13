@@ -186,3 +186,140 @@ async fn favorites_are_read_from_files_by_a_fresh_device() {
     }
     assert!(updated, "second daemon retained stale favorite metadata");
 }
+
+#[tokio::test]
+async fn common_image_favorites_survive_rescan_restart_and_filesystem_rename() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::create_dir(root.join("clips")).unwrap();
+    std::fs::create_dir(root.join("images")).unwrap();
+    let names = ["photo.WEBP", "motion.GIF", "bitmap.BMP", "modern.AVIF"];
+    for name in names {
+        let output = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=16x16:rate=1",
+                "-frames:v",
+                "1",
+                "-threads",
+                "1",
+            ])
+            .arg(root.join("images").join(name))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let (_first, first) = start(root, 1).await;
+    let client = reqwest::Client::new();
+    let list = |base: String| {
+        let client = client.clone();
+        async move {
+            client
+                .get(format!("{base}/api/images"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()["images"]
+                .as_array()
+                .unwrap()
+                .clone()
+        }
+    };
+    let initial = list(first.clone()).await;
+    assert_eq!(initial.len(), names.len());
+    for name in names {
+        let image = initial.iter().find(|image| image["name"] == name).unwrap();
+        assert_eq!(image["favorite"], false, "{name}");
+        let slug = image["slug"].as_str().unwrap();
+        let response = client
+            .post(format!("{first}/api/images/{slug}/favorite"))
+            .json(&json!({"favorite": true}))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "{name}: {}",
+            response.text().await.unwrap()
+        );
+    }
+    let (_second, second) = start(root, 2).await;
+    let persisted = list(second.clone()).await;
+    assert_eq!(persisted.len(), names.len());
+    for name in names {
+        assert_eq!(
+            persisted
+                .iter()
+                .find(|image| image["name"] == name)
+                .unwrap()["favorite"],
+            true,
+            "{name}"
+        );
+        std::fs::rename(
+            root.join("images").join(name),
+            root.join("images").join(format!("renamed-{name}")),
+        )
+        .unwrap();
+    }
+    client
+        .post(format!("{second}/api/library/rescan"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let renamed = list(second.clone()).await;
+    assert_eq!(renamed.len(), names.len());
+    for name in names {
+        let renamed_name = format!("renamed-{name}");
+        let image = renamed
+            .iter()
+            .find(|image| image["name"] == renamed_name)
+            .unwrap_or_else(|| panic!("missing {renamed_name}: {renamed:?}"));
+        assert_eq!(image["favorite"], true, "{renamed_name}");
+        let slug = image["slug"].as_str().unwrap();
+        let response = client
+            .post(format!("{second}/api/images/{slug}/favorite"))
+            .json(&json!({"favorite": false}))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "{renamed_name}: {}",
+            response.text().await.unwrap()
+        );
+    }
+    client
+        .post(format!("{first}/api/library/rescan"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let refreshed = list(first.clone()).await;
+    assert_eq!(refreshed.len(), names.len());
+    for name in names {
+        let renamed_name = format!("renamed-{name}");
+        assert_eq!(
+            refreshed
+                .iter()
+                .find(|image| image["name"] == renamed_name)
+                .unwrap()["favorite"],
+            false,
+            "{renamed_name}"
+        );
+    }
+}

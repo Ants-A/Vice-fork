@@ -91,6 +91,44 @@ async fn daemon_api_media_lifecycle_and_public_isolation() {
     } else {
         None
     };
+    // Keep these as real decodable images: arbitrary bytes only exercise routing.
+    let mut clipboard_fixtures = Vec::new();
+    if original_jpeg.is_some() {
+        for name in [
+            "valid-png.PNG",
+            "valid-jpeg.JPG",
+            "valid-webp.WEBP",
+            "valid-gif.GIF",
+            "valid-bmp.BMP",
+            "valid-avif.AVIF",
+        ] {
+            let path = root.join("images").join(name);
+            let output = Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=size=32x24:rate=1",
+                    "-frames:v",
+                    "1",
+                    "-threads",
+                    "1",
+                ])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "cannot generate {name}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            clipboard_fixtures.push((name, std::fs::read(path).unwrap()));
+        }
+    } else {
+        eprintln!("skipping valid image clipboard fixtures: ffmpeg is unavailable");
+    }
     for (name, script) in [
         (
             "systemctl",
@@ -273,6 +311,70 @@ async fn daemon_api_media_lifecycle_and_public_isolation() {
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
         assert_eq!(&png[16..24], &[0, 0, 0, 32, 0, 0, 0, 24]);
         assert_eq!(std::fs::read(bitmap).unwrap(), original_bitmap);
+    }
+    for (name, original) in clipboard_fixtures {
+        let slug = images
+            .iter()
+            .find(|image| image["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name}"))["slug"]
+            .as_str()
+            .unwrap();
+        let slug = percent_encoding::utf8_percent_encode(slug, percent_encoding::NON_ALPHANUMERIC);
+        // Do not allow a stale successful capture to mask a failed invocation.
+        let captured = root.join("run/copied-image");
+        let _ = std::fs::remove_file(&captured);
+        let response = client
+            .post(format!("{base}/api/images/{slug}/copy"))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "{name}: {}",
+            response.text().await.unwrap()
+        );
+        let png = std::fs::read(&captured).unwrap();
+        assert!(
+            png.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "{name} did not produce PNG"
+        );
+        let source = root.join("images").join(name);
+        assert_eq!(
+            std::fs::read(&source).unwrap(),
+            original,
+            "{name} was modified"
+        );
+        if name.ends_with("PNG") {
+            assert_eq!(png, original, "PNG should be copied losslessly");
+        }
+        // Decode the entire payload and compare pixels, not just its header.
+        let decode = |path: &std::path::Path| {
+            let output = Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(path)
+                .args([
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgb24",
+                    "-threads",
+                    "1",
+                    "-",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{name} decode failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.stdout
+        };
+        let pixels = decode(&source);
+        assert_eq!(pixels.len(), 32 * 24 * 3, "{name} dimensions");
+        assert_eq!(decode(&captured), pixels, "{name} clipboard pixels differ");
     }
     let clips: Value = client
         .get(format!("{base}/api/clips"))
