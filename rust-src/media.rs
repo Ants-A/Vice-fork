@@ -529,6 +529,16 @@ pub async fn write_metadata_tags(
     timeout: f64,
     readrate: Option<f64>,
 ) -> Result<bool> {
+    write_metadata_tags_with_lock(path, requested, timeout, readrate, None).await
+}
+
+pub(crate) async fn write_metadata_tags_with_lock(
+    path: &Path,
+    requested: &HashMap<String, String>,
+    timeout: f64,
+    readrate: Option<f64>,
+    publication_lock: Option<&tokio::sync::Mutex<()>>,
+) -> Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let ext = path
         .extension()
@@ -583,6 +593,19 @@ pub async fn write_metadata_tags(
     {
         return Ok(false);
     }
+    std::fs::set_permissions(&tmp.0, before.permissions())?;
+    let times = std::fs::FileTimes::new()
+        .set_accessed(before.accessed()?)
+        .set_modified(before.modified()?);
+    std::fs::File::options()
+        .write(true)
+        .open(&tmp.0)?
+        .set_times(times)?;
+    // Background playlist writes only need to exclude edits during publication.
+    let _publication = match publication_lock {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
     let now = match std::fs::metadata(path) {
         Ok(m) => m,
         Err(_) => return Ok(false),
@@ -602,14 +625,6 @@ pub async fn write_metadata_tags(
     ) {
         return Ok(false);
     }
-    std::fs::set_permissions(&tmp.0, before.permissions())?;
-    let times = std::fs::FileTimes::new()
-        .set_accessed(before.accessed()?)
-        .set_modified(before.modified()?);
-    std::fs::File::options()
-        .write(true)
-        .open(&tmp.0)?
-        .set_times(times)?;
     std::fs::rename(&tmp.0, path)?;
     Ok(true)
 }

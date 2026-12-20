@@ -70,6 +70,7 @@ pub struct AppState {
     pub metadata: Mutex<HashMap<PathBuf, (u64, u128, Value)>>,
     media_jobs: Mutex<HashMap<PathBuf, std::sync::Weak<Mutex<()>>>>,
     pub edits: Mutex<()>,
+    playlist_tag_writes: Mutex<()>,
     pub clip_writing: std::sync::atomic::AtomicBool,
     clip_saves: Mutex<()>,
     game_context: Mutex<crate::game_context::GameContext>,
@@ -350,6 +351,7 @@ impl AppState {
             metadata: Mutex::new(metadata),
             media_jobs: Mutex::new(HashMap::new()),
             edits: Mutex::new(()),
+            playlist_tag_writes: Mutex::new(()),
             clip_writing: std::sync::atomic::AtomicBool::new(false),
             clip_saves: Mutex::new(()),
             game_context: Mutex::new(crate::game_context::GameContext::default()),
@@ -2815,9 +2817,8 @@ async fn media_api(
                 path.clone()
             };
             let ext = s.media_format(&path).await;
-            let tmp = MediaTemp(
-                path.with_file_name(format!(".{}.trimming.{ext}", uuid::Uuid::new_v4().simple())),
-            );
+            let staged_path =
+                path.with_file_name(format!(".{}.trimming.{ext}", uuid::Uuid::new_v4().simple()));
             let work_dir = cache_dir().join("trims");
             tokio::fs::create_dir_all(&work_dir)
                 .await
@@ -2828,27 +2829,35 @@ async fn media_api(
                     run_media_attempt_for(&s, &path, args, 900, "trim_progress", Some(end - start), job_id)
                 })
             }).await?;
-            stage_trim(&s, slug, job_id, &work.0, &tmp.0).await?;
+            let (staged, staged_identity) = stage_trim(
+                &s,
+                slug,
+                job_id,
+                work,
+                staged_path,
+                (!copy).then(|| path.clone()),
+                TRIM_LIBRARY_IDLE,
+            )
+            .await?;
             // Encoding and staging can overlap, but publication must not
             // race the final identity check with another file edit.
-            let _edit = s.edits.lock().await;
-            if filesystem_cache_key(&path).await? != identity {
+            let _edit = tokio::time::timeout(TRIM_LIBRARY_IDLE, s.edits.lock())
+                .await
+                .context("The clip library is busy. Please retry the trim.")?;
+            let current = tokio::time::timeout(TRIM_LIBRARY_IDLE, filesystem_cache_key(&path))
+                .await
+                .context(
+                    "The clip library is not responding. Check the library drive and retry.",
+                )??;
+            if current != identity {
                 return Err(bad("the clip changed while it was being trimmed; retry"));
-            }
-            // The library displays modification time as the clip's creation
-            // date. Preserve it when replacing the original file.
-            if !copy {
-                let original = path.clone();
-                let staged = tmp.0.clone();
-                tokio::task::spawn_blocking(move || preserve_clip_date(&original, &staged))
-                    .await.map_err(anyhow::Error::from)??;
             }
             let new_slug = if copy {
                 uuid::Uuid::new_v4().simple().to_string()
             } else {
                 slug.to_owned()
             };
-            tokio::fs::rename(&tmp.0, &final_path)
+            tokio::fs::rename(&staged.0, &final_path)
                 .await
                 .map_err(anyhow::Error::from)?;
             if copy {
@@ -2882,11 +2891,6 @@ async fn media_api(
                 }
                 s.emit(json!({"type":"playlists_changed","playlists":store.list_playlists()}));
             }
-            let owned = final_path.clone();
-            let identity = tokio::task::spawn_blocking(move || media::FileIdentity::read(&owned))
-                .await
-                .map_err(anyhow::Error::from)?
-                .map_err(anyhow::Error::from)?;
             s.files
                 .write()
                 .await
@@ -2894,12 +2898,12 @@ async fn media_api(
             s.identities
                 .write()
                 .await
-                .insert(final_path.clone(), identity);
+                .insert(final_path.clone(), staged_identity);
             s.metadata.lock().await.insert(
                 final_path.clone(),
                 (
-                    identity.size,
-                    identity.mtime_ns,
+                    staged_identity.size,
+                    staged_identity.mtime_ns,
                     serde_json::to_value(info).map_err(anyhow::Error::from)?,
                 ),
             );
@@ -2914,7 +2918,7 @@ async fn media_api(
             }
             s.flush_metadata(false).await;
             s.emit(
-                json!({"type":"clip_saved","clip":s.clip_json(&new_slug,&final_path,true).await}),
+                json!({"type":"clip_saved","clip":s.clip_json(&new_slug,&final_path,false).await}),
             );
             ok(json!({"ok":true,"slug":new_slug,"copy":copy}))
         }
@@ -3619,52 +3623,112 @@ where
     }
 }
 
-/// Avoid copying a locally stored trim onto the same filesystem. Cross-device
-/// libraries (including mounted shares) receive one sequential upload, with
-/// progress distinct from encoding so the remaining wait is visible.
-async fn stage_trim(state: &Shared, slug: &str, job_id: Option<&str>, source: &FsPath, target: &FsPath) -> Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let progress = |done: u64, total: u64| {
-        state.emit(json!({"type":"trim_progress", "slug":slug, "job_id":job_id,
-        "encoder":"", "phase":"uploading", "progress":done as f64 / total.max(1) as f64, "bytes":done, "total":total}))
-    };
-    match tokio::fs::rename(source, target).await {
-        Ok(()) => {
-            progress(1, 1);
-            return Ok(());
+const TRIM_LIBRARY_IDLE: Duration = Duration::from_secs(30);
+
+struct StagedTrim(PathBuf);
+
+impl Drop for StagedTrim {
+    fn drop(&mut self) {
+        let path = std::mem::take(&mut self.0);
+        // A filesystem can block on unlink as well as on writing.
+        tokio::task::spawn_blocking(move || {
+            let _ = std::fs::remove_file(path);
+        });
+    }
+}
+
+/// Keep slow library I/O off the async runtime. A timed-out worker owns only
+/// its private staging path and can never publish over the original clip.
+async fn stage_trim(
+    state: &Shared,
+    slug: &str,
+    job_id: Option<&str>,
+    source: MediaTemp,
+    target: PathBuf,
+    preserve_date_from: Option<PathBuf>,
+    idle: Duration,
+) -> Result<(StagedTrim, media::FileIdentity)> {
+    let (progress, mut updates) = watch::channel((0, 0));
+    let mut shutdown = state.shutdown.subscribe();
+    let mut worker = tokio::task::spawn_blocking(move || {
+        let target = StagedTrim(target);
+        copy_trim_to_stage(&source.0, &target.0, &progress)?;
+        if progress.is_closed() {
+            bail!("trim upload stopped");
         }
+        if let Some(original) = preserve_date_from {
+            preserve_clip_date(&original, &target.0)?;
+        }
+        let identity = media::FileIdentity::read(&target.0)?;
+        Ok((target, identity))
+    });
+    let emit = |done: u64, total: u64| {
+        state.emit(json!({"type":"trim_progress", "slug":slug, "job_id":job_id,
+            "encoder":"", "phase":"uploading", "progress":done as f64 / total.max(1) as f64, "bytes":done, "total":total}));
+    };
+    emit(0, 0);
+    loop {
+        tokio::select! {
+            result = &mut worker => {
+                let (target, identity) = result??;
+                emit(identity.size, identity.size);
+                return Ok((target, identity));
+            }
+            Ok(()) = updates.changed() => {
+                let (done, total) = *updates.borrow_and_update();
+                emit(done, total);
+            }
+            _ = tokio::time::sleep(idle) => {
+                bail!("Copying the trim stalled. Check the library drive and retry.");
+            }
+            _ = shutdown.changed() => bail!("trim upload stopped"),
+        }
+    }
+}
+
+fn copy_trim_to_stage(
+    source: &FsPath,
+    target: &FsPath,
+    progress: &watch::Sender<(u64, u64)>,
+) -> Result<()> {
+    use std::io::{Read, Write};
+
+    match std::fs::rename(source, target) {
+        Ok(()) => return Ok(()),
         Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {}
         Err(error) => return Err(error.into()),
     }
-    let mut input = tokio::fs::File::open(source).await?;
-    let total = input.metadata().await?.len();
-    let mut output = tokio::fs::File::create(target).await?;
-    output.set_max_buf_size(4 * 1024 * 1024);
-    input.set_max_buf_size(4 * 1024 * 1024);
+    if progress.is_closed() {
+        bail!("trim upload stopped");
+    }
+    let mut input = std::fs::File::open(source)?;
+    let total = input.metadata()?.len();
+    let mut output = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(target)?;
     let mut buffer = vec![0_u8; 4 * 1024 * 1024];
     let mut done = 0;
     let mut last = Instant::now();
-    progress(0, total);
     loop {
-        if *state.shutdown.borrow() {
+        if progress.is_closed() {
             bail!("trim upload stopped");
         }
-        let count = input.read(&mut buffer).await?;
+        let count = input.read(&mut buffer)?;
         if count == 0 {
             break;
         }
-        output.write_all(&buffer[..count]).await?;
+        output.write_all(&buffer[..count])?;
         done += count as u64;
         if done < total && last.elapsed() >= Duration::from_millis(200) {
-            progress(done, total);
+            progress.send((done, total))?;
             last = Instant::now();
         }
     }
-    output.flush().await?;
+    output.sync_data()?;
     if done != total {
         bail!("trim upload ended before the completed file was copied");
     }
-    progress(done, total);
     Ok(())
 }
 
@@ -3791,7 +3855,7 @@ async fn playlist_api(s: Shared, parts: &[&str], method: &Method, body: &Value) 
             if *s.shutdown.borrow() {
                 break;
             }
-            let _edit = s.edits.lock().await;
+            let _tag_write = s.playlist_tag_writes.lock().await;
             let tag = s.playlists.lock().await.metadata_for(&slug, None);
             let existing = media::probe_container_tags(&path).await.unwrap_or_default();
             let old = existing
@@ -3812,7 +3876,15 @@ async fn playlist_api(s: Shared, parts: &[&str], method: &Method, body: &Value) 
             }
             if old != new {
                 let tags = HashMap::from([("vice_playlists".into(), tag)]);
-                if let Err(e) = media::write_metadata_tags(&path, &tags, 600.0, Some(1.0)).await {
+                if let Err(e) = media::write_metadata_tags_with_lock(
+                    &path,
+                    &tags,
+                    600.0,
+                    Some(1.0),
+                    Some(&s.edits),
+                )
+                .await
+                {
                     tracing::warn!(%e,"playlist tag write failed");
                 }
             }
@@ -4828,7 +4900,17 @@ mod tests {
         cfg.output.directory = dir.path().join("clips").to_string_lossy().into();
         cfg.output.image_directory = dir.path().join("images").to_string_lossy().into();
         let state = AppState::new(cfg);
-        stage_trim(&state, "clip", None, &source, &target).await.unwrap();
+        let (_staged, _) = stage_trim(
+            &state,
+            "clip",
+            None,
+            MediaTemp(source.clone()),
+            target.clone(),
+            None,
+            TRIM_LIBRARY_IDLE,
+        )
+        .await
+        .unwrap();
         assert!(!source.exists());
         assert_eq!(target.metadata().unwrap().ino(), inode);
         assert_eq!(std::fs::read(&target).unwrap(), b"finished trim");
@@ -4852,15 +4934,78 @@ mod tests {
         cfg.output.image_directory = local.path().join("images").to_string_lossy().into();
         let state = AppState::new(cfg);
         let mut events = state.events.subscribe();
-        stage_trim(&state, "clip", None, &source, &target).await.unwrap();
+        let (_staged, _) = stage_trim(
+            &state,
+            "clip",
+            None,
+            MediaTemp(source.clone()),
+            target.clone(),
+            None,
+            TRIM_LIBRARY_IDLE,
+        )
+        .await
+        .unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), data);
-        assert!(source.exists());
+        assert!(!source.exists());
         let mut finished = false;
         while let Ok(event) = events.try_recv() {
             assert_eq!(event["phase"], "uploading");
             finished |= event["progress"] == 1.0 && event["bytes"] == data.len() as u64;
         }
         assert!(finished);
+    }
+    #[tokio::test]
+    async fn stalled_trim_copy_times_out_without_publishing() {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(remote) = tempfile::tempdir_in("/dev/shm") else {
+            return;
+        };
+        let local = tempfile::tempdir().unwrap();
+        if local.path().metadata().unwrap().dev() == remote.path().metadata().unwrap().dev() {
+            return;
+        }
+        let source = local.path().join("blocked");
+        let target = remote.path().join(".staged.mp4");
+        let original = remote.path().join("clip.mp4");
+        std::fs::write(&original, b"original clip").unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&source)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // Holding this descriptor open lets the worker open the FIFO, then
+        // blocks its read until after the staging deadline has expired.
+        let fifo = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&source)
+            .unwrap();
+        let state = AppState::new(Config::default());
+        let error = stage_trim(
+            &state,
+            "clip",
+            None,
+            MediaTemp(source.clone()),
+            target.clone(),
+            Some(original.clone()),
+            Duration::from_millis(500),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("Copying the trim stalled"));
+        drop(fifo);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while source.exists() || target.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(original).unwrap(), b"original clip");
     }
     #[test]
     fn trimmed_highlights_rebase_and_keep_user_fields() {
