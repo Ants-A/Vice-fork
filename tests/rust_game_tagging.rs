@@ -166,6 +166,8 @@ while :; do sleep 0.05 & wait $!; done
         .env("VICE_DATA_DIR", root.join("data"))
         .env("VICE_CACHE_DIR", root.join("cache"))
         .env("XDG_RUNTIME_DIR", root.join("run"))
+        // Prevent display recovery from replacing the isolated runtime directory.
+        .env("WAYLAND_DISPLAY", "vice-test-display")
         .env("HYPRLAND_INSTANCE_SIGNATURE", "vice-tagging-test")
         .env("VICE_TEST_FOCUS", &focus)
         .env("VICE_TEST_FOCUS_QUERIES", &queries)

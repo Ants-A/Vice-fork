@@ -24,7 +24,7 @@
   {"name": "Rimworld", "matches": ["RimWorldLinux"]},
   {"name": "Risk of Rain 2", "matches": ["Risk of Rain 2.exe"]},
   {"name": "Deep Rock Galactic", "matches": ["FSD-Win64-Shipping.exe"]},
-  {"name": "Helldivers 2", "matches": ["helldivers2.exe"]},
+  {"name": "Helldivers 2", "matches": ["helldivers2.exe", "steam_app_553850"]},
   {"name": "Baldur's Gate 3", "matches": ["bg3.exe", "bg3_dx11.exe"]},
   {"name": "Path of Exile", "matches": ["pathofexile.exe", "pathofexilesteam.exe"]},
   {"name": "Rocket League", "matches": ["RocketLeague.exe"]},

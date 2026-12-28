@@ -190,10 +190,43 @@ fn run(cfg: Config, events: mpsc::UnboundedSender<HotkeyEvent>, stop: watch::Rec
         }
         std::thread::sleep(Duration::from_millis(8));
     }
+    finish_pending(&mut dispatcher, &events);
+}
+fn finish_pending(dispatcher: &mut Dispatcher, events: &mpsc::UnboundedSender<HotkeyEvent>) {
+    // Replacement ends the old double-tap window: resolve with the old binding.
+    // During daemon shutdown the receiver loop has already stopped, so these
+    // queued events cannot initiate a clip.
+    for event in dispatcher.flush(Instant::now() + DOUBLE_TAP_WINDOW) {
+        let _ = events.send(event);
+    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stopping_listener_preserves_pending_clip() {
+        let mut dispatcher = Dispatcher::new(&Config::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        dispatcher.handle("KEY_F9", 1, Instant::now());
+        finish_pending(&mut dispatcher, &tx);
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Clip(20)));
+        finish_pending(&mut dispatcher, &tx);
+        assert!(rx.try_recv().is_err());
+    }
+    #[test]
+    fn stopping_after_double_tap_does_not_send_clip() {
+        let mut dispatcher = Dispatcher::new(&Config::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let now = Instant::now();
+        dispatcher.handle("KEY_F9", 1, now);
+        assert!(
+            dispatcher
+                .handle("KEY_F9", 1, now)
+                .contains(&HotkeyEvent::SessionToggle)
+        );
+        finish_pending(&mut dispatcher, &tx);
+        assert!(rx.try_recv().is_err());
+    }
     #[test]
     fn double_tap_suppresses_single() {
         let mut d = Dispatcher::new(&Config::default());

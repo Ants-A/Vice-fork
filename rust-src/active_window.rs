@@ -485,6 +485,16 @@ mod tests {
         assert_eq!(focused_sway_node(&tree).unwrap()["app_id"], "game");
     }
     #[test]
+    fn helldivers_niri_xwayland_satellite_uses_builtin_game_name() {
+        let win = ActiveWindow {
+            process: "xwayland-satell".into(),
+            class: "steam_app_553850".into(),
+            pid: 0,
+            window_id: None,
+        };
+        assert_eq!(match_game(&win, &[]).as_deref(), Some("Helldivers 2"));
+    }
+    #[test]
     fn steam_ids_have_numeric_boundaries() {
         assert!(!needle_hits("steam_app_70", "steam_app_700330"));
         assert!(needle_hits("steam_app_70", "steam_app_70"));
