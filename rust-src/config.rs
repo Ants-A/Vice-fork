@@ -19,6 +19,7 @@ macro_rules! section {
     }
 }
 section!(RecordingConfig {
+    start_on_launch: bool = true,
     buffer_duration: i64 = 120, clip_duration: i64 = 20, fps: i64 = 60,
     display: Option<String> = None, follow_mouse_display: bool = false,
     window_capture: bool = false, resolution: Option<String> = None,
@@ -405,6 +406,15 @@ mod tests {
         assert_eq!(cfg.recording.color_depth, "8");
         assert_eq!(cfg.overlay.keys_scale, 3.);
         assert_eq!(cfg.hotkeys.clip, "KEY_F9");
+    }
+    #[test]
+    fn recording_start_on_launch_defaults_and_roundtrips() {
+        let missing: Config = toml::from_str("[recording]\n").unwrap();
+        assert!(missing.recording.start_on_launch);
+        let disabled: Config = toml::from_str("[recording]\nstart_on_launch=false\n").unwrap();
+        assert!(!disabled.recording.start_on_launch);
+        let restored: Config = toml::from_str(&toml::to_string(&disabled).unwrap()).unwrap();
+        assert!(!restored.recording.start_on_launch);
     }
     #[test]
     fn recording_gains_keep_four_times_volume_after_reload() {

@@ -686,6 +686,8 @@
     "secAdvanced": "Erweitert",
     "cardDiscord": "Discord Rich Presence",
     "optAutoRecommended": "Automatisch (empfohlen)",
+    "startOnLaunch": "Aufnahme beim Start beginnen",
+    "startOnLaunchHelp": "Die Aufnahme beim Öffnen der App automatisch starten.",
     "bufferDuration": "Pufferlänge",
     "bufferOnDisk": "Der Puffer liegt auf der Festplatte, lange Zeiten sind also kein Problem.",
     "bufferPlain": "Sekunden Gameplay, die im rollenden Puffer bleiben",

@@ -14,6 +14,7 @@ export const MAX_RECORDING_VOLUME = 400;
  * also reachable from Home and have to agree with it immediately.
  */
 export interface Draft {
+  startOnLaunch: boolean;
   bufferDuration: number;
   clipDuration: number;
   fps: string;
@@ -127,6 +128,7 @@ export function draftFromConfig(config: Config): Draft {
   const isPreset = RESOLUTION_PRESETS.some(([value]) => value === resolution);
 
   return {
+    startOnLaunch: r.start_on_launch !== false,
     bufferDuration: num(r.buffer_duration, 120),
     clipDuration: num(r.clip_duration, 20),
     fps: String(num(r.fps, 60)),
@@ -239,6 +241,7 @@ export function patchFromDraft(draft: Draft): Record<string, Record<string, unkn
   const resolution = resolvedResolution(draft);
   return {
     recording: {
+      start_on_launch: draft.startOnLaunch,
       buffer_duration: requiredBuffer(draft),
       clip_duration: draft.clipDuration,
       fps: Number(draft.fps),

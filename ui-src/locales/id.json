@@ -696,6 +696,8 @@
     "secAdvanced": "Lanjutan",
     "cardDiscord": "Discord Rich Presence",
     "optAutoRecommended": "Otomatis (disarankan)",
+    "startOnLaunch": "Mulai merekam saat aplikasi dibuka",
+    "startOnLaunchHelp": "Mulai merekam secara otomatis saat aplikasi dibuka.",
     "bufferDuration": "Durasi buffer",
     "bufferOnDisk": "Buffer disimpan di disk, jadi durasi panjang tidak masalah.",
     "bufferPlain": "Durasi aktivitas bermain dalam detik yang disimpan di buffer bergulir",

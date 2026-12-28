@@ -310,7 +310,7 @@ impl AppState {
             recorder: Mutex::new(Recorder::new(cfg.clone())),
             overlay: Mutex::new(crate::key_overlay::OverlayHost::default()),
             session_highlights: Mutex::new(Vec::new()),
-            paused: std::sync::atomic::AtomicBool::new(false),
+            paused: std::sync::atomic::AtomicBool::new(!cfg.recording.start_on_launch),
             recorder_error: RwLock::new(None),
             hotkeys_available: std::sync::atomic::AtomicBool::new(false),
             cfg: RwLock::new(cfg.clone()),

@@ -686,6 +686,8 @@
     "secAdvanced": "Avancé",
     "cardDiscord": "Discord Rich Presence",
     "optAutoRecommended": "Auto (recommandé)",
+    "startOnLaunch": "Démarrer l’enregistrement au lancement",
+    "startOnLaunchHelp": "Démarrer automatiquement l’enregistrement à l’ouverture de l’application.",
     "bufferDuration": "Durée du tampon",
     "bufferOnDisk": "Le tampon est conservé sur le disque, donc les longues durées ne posent pas de problème.",
     "bufferPlain": "Secondes de gameplay conservées dans le tampon glissant",

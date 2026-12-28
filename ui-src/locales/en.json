@@ -749,6 +749,8 @@
     "secAdvanced": "Advanced",
     "cardDiscord": "Discord Rich Presence",
     "optAutoRecommended": "Auto (recommended)",
+    "startOnLaunch": "Start recording on launch",
+    "startOnLaunchHelp": "Automatically start recording when the app opens.",
     "bufferDuration": "Buffer duration",
     "bufferOnDisk": "Buffer is kept on disk, so long durations are fine.",
     "bufferPlain": "Seconds of gameplay kept in the rolling buffer",

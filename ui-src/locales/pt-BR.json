@@ -652,6 +652,8 @@
     "secAdvanced": "Avançado",
     "cardDiscord": "Discord Rich Presence",
     "optAutoRecommended": "Automático (recomendado)",
+    "startOnLaunch": "Iniciar gravação ao abrir",
+    "startOnLaunchHelp": "Iniciar a gravação automaticamente ao abrir o aplicativo.",
     "bufferDuration": "Duração do buffer",
     "bufferOnDisk": "O buffer é mantido no disco, então longas durações não serão um problema.",
     "bufferPlain": "Tempo de gameplay mantido no buffer ativo",

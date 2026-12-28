@@ -393,6 +393,14 @@ export function Settings() {
       <div className="settings-body" ref={bodyRef}>
         {/* ── Recording ─────────────────────────────────────────── */}
         <Card id="recording" title={t('settings.secRecording')} register={register('recording')}>
+          <Row label={t('settings.startOnLaunch')} help={t('settings.startOnLaunchHelp')}>
+            <Toggle
+              label={t('settings.startOnLaunch')}
+              checked={draft.startOnLaunch}
+              onChange={startOnLaunch => update({startOnLaunch})}
+            />
+          </Row>
+
           <Row label={t('settings.bufferDuration')} note={buffer}>
             <Slider
               label={t('settings.bufferDuration')}

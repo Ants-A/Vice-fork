@@ -113,11 +113,13 @@ pub async fn run(open_ui: bool) -> Result<()> {
     });
     let recording_state = state.clone();
     let recorder_task = tokio::spawn(async move {
-        match recording_state.recorder.lock().await.start().await {
-            Ok(()) => *recording_state.recorder_error.write().await = None,
-            Err(e) => {
-                tracing::error!(%e,"recording failed to start");
-                *recording_state.recorder_error.write().await = Some(e.to_string());
+        if !recording_state.paused.load(std::sync::atomic::Ordering::Relaxed) {
+            match recording_state.recorder.lock().await.start().await {
+                Ok(()) => *recording_state.recorder_error.write().await = None,
+                Err(e) => {
+                    tracing::error!(%e,"recording failed to start");
+                    *recording_state.recorder_error.write().await = Some(e.to_string());
+                }
             }
         }
     });
