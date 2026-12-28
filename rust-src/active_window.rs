@@ -324,13 +324,20 @@ pub fn match_game(win: &ActiveWindow, custom: &[DiscordCustomGame]) -> Option<St
     }
     let builtin: Vec<DiscordCustomGame> =
         serde_json::from_str(include_str!("../vice/data/games.json")).unwrap_or_default();
-    for entries in [custom, builtin.as_slice()] {
+    for (entries, is_builtin) in [(custom, false), (builtin.as_slice(), true)] {
         let mut best: Option<(&DiscordCustomGame, usize)> = None;
         for entry in entries {
             for needle in &entry.matches {
                 let needle = needle.to_lowercase();
                 if !needle.is_empty()
-                    && haystacks.iter().any(|h| needle_hits(&needle, h))
+                    && haystacks.iter().any(|h| {
+                        // Built-in identifiers prefixed with '=' require an exact match.
+                        if let Some(exact) = needle.strip_prefix('=').filter(|_| is_builtin) {
+                            h == exact
+                        } else {
+                            needle_hits(&needle, h)
+                        }
+                    })
                     && best.is_none_or(|(_, len)| needle.len() > len)
                 {
                     best = Some((entry, needle.len()));
@@ -352,12 +359,13 @@ pub fn match_game(win: &ActiveWindow, custom: &[DiscordCustomGame]) -> Option<St
     }
     let process = win.process.to_lowercase();
     if process.len() == 15 {
-        for entries in [custom, builtin.as_slice()] {
+        for (entries, is_builtin) in [(custom, false), (builtin.as_slice(), true)] {
             let mut best: Option<(&DiscordCustomGame, usize)> = None;
             for entry in entries {
                 for needle in &entry.matches {
                     let needle = needle.to_lowercase();
-                    if needle.len() > 15
+                    if !(is_builtin && needle.starts_with('='))
+                        && needle.len() > 15
                         && needle.starts_with(&process)
                         && best.is_none_or(|(_, len)| needle.len() > len)
                     {
@@ -493,6 +501,37 @@ mod tests {
             window_id: None,
         };
         assert_eq!(match_game(&win, &[]).as_deref(), Some("Helldivers 2"));
+    }
+    #[test]
+    fn sober_identifiers_detect_roblox_without_matching_similar_apps() {
+        for (process, class, expected) in [
+            ("xwayland-satell", "org.vinegarhq.Sober", Some("Roblox")),
+            ("SOBER", "", Some("Roblox")),
+            ("", "sober", Some("Roblox")),
+            ("sober-helper", "org.vinegarhq.SoberHelper", None),
+            ("org.vinegarhq.s", "", None),
+        ] {
+            let win = ActiveWindow {
+                process: process.into(),
+                class: class.into(),
+                pid: 0,
+                window_id: None,
+            };
+            assert_eq!(
+                match_game(&win, &[]).as_deref(),
+                expected,
+                "{process} {class}"
+            );
+        }
+        let win = ActiveWindow {
+            class: "org.vinegarhq.Sober".into(),
+            ..Default::default()
+        };
+        let custom = DiscordCustomGame {
+            name: "My game".into(),
+            matches: vec!["vinegarhq".into()],
+        };
+        assert_eq!(match_game(&win, &[custom]).as_deref(), Some("My game"));
     }
     #[test]
     fn steam_ids_have_numeric_boundaries() {

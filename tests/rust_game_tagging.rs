@@ -107,7 +107,7 @@ if [ "$1" = activewindow ]; then
     focus=$(cat "$VICE_TEST_FOCUS")
     printf '%s\n' "$focus" >> "$VICE_TEST_FOCUS_QUERIES"
     case "$focus" in
-        game) printf '%s\n' '{"class":"Cyberpunk2077.exe","pid":0,"size":[160,90]}' ;;
+        game) printf '%s\n' '{"class":"org.vinegarhq.Sober","pid":0,"size":[160,90]}' ;;
         *) printf '%s\n' '{"class":"test-terminal","pid":0,"size":[160,90]}' ;;
     esac
 else
@@ -232,14 +232,14 @@ while :; do sleep 0.05 & wait $!; done
         "focus must change before the file is finalized"
     );
     assert_eq!(
-        first["game"], "Cyberpunk 2077",
+        first["game"], "Roblox",
         "first clip must create an automatic game playlist even if saving finishes on another workspace"
     );
     assert!(
         first["name"]
             .as_str()
             .context("filename")?
-            .contains("Cyberpunk"),
+            .contains("Roblox"),
         "filename and playlist must share the captured game: {first}"
     );
     let first_slug = first["slug"].as_str().context("slug")?.to_owned();
@@ -248,7 +248,7 @@ while :; do sleep 0.05 & wait $!; done
     let playlists = lists["playlists"].as_array().context("playlists")?;
     assert_eq!(playlists.len(), 1);
     assert_eq!(playlists[0]["kind"], "auto");
-    assert_eq!(playlists[0]["game"], "Cyberpunk 2077");
+    assert_eq!(playlists[0]["game"], "Roblox");
     assert_eq!(playlists[0]["clip_slugs"], json!([first_slug]));
 
     // Save on the other workspace while the replay still contains the game.
@@ -259,7 +259,7 @@ while :; do sleep 0.05 & wait $!; done
         .error_for_status()?;
     let second = next_clip(&client, &base, &seen).await?;
     assert_eq!(
-        second["game"], "Cyberpunk 2077",
+        second["game"], "Roblox",
         "recent replay game should survive a workspace switch before the trigger"
     );
     seen.insert(second["slug"].as_str().context("second slug")?.to_owned());
@@ -287,7 +287,7 @@ while :; do sleep 0.05 & wait $!; done
         !third["name"]
             .as_str()
             .context("third filename")?
-            .contains("Cyberpunk")
+            .contains("Roblox")
     );
     assert_eq!(
         get(&client, &base, "/api/playlists").await?["playlists"][0]["clip_slugs"]
