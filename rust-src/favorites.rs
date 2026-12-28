@@ -1,7 +1,80 @@
-//! Portable favorite markers in PNG text chunks and JPEG comment segments.
+//! PNG/JPEG favorites travel with the image as embedded metadata. For WebP,
+//! GIF, BMP and AVIF we use a Linux user xattr instead of rewriting their
+//! containers: this preserves animation, pixels and existing metadata exactly.
+//! Xattrs survive renames and restarts and disappear on deletion, but ordinary
+//! copies, uploads, backups and some filesystems do not preserve/support them.
+//! Unsupported xattrs produce an error rather than silently losing a favorite.
 use anyhow::{Context, Result, bail};
-use std::os::unix::fs::MetadataExt;
+use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
 use std::{fs, path::Path};
+
+const XATTR: &[u8] = b"user.vice_favorite\0";
+
+fn uses_xattr(input: &[u8]) -> bool {
+    let avif = (|| {
+        if input.get(4..8)? != b"ftyp" {
+            return None;
+        }
+        let size = u32::from_be_bytes(input.get(..4)?.try_into().ok()?) as usize;
+        if size < 16 || size % 4 != 0 {
+            return None;
+        }
+        let ftyp = input.get(..size)?;
+        Some(
+            matches!(&ftyp[8..12], b"avif" | b"avis")
+                || ftyp[16..]
+                    .chunks_exact(4)
+                    .any(|brand| matches!(brand, b"avif" | b"avis")),
+        )
+    })()
+    .unwrap_or(false);
+    input.starts_with(b"RIFF") && input.get(8..12) == Some(b"WEBP")
+        || input.starts_with(b"GIF87a")
+        || input.starts_with(b"GIF89a")
+        || input.starts_with(b"BM")
+        || avif
+}
+
+fn read_xattr(file: &fs::File) -> Result<bool> {
+    let mut value = [0u8; 1];
+    // The descriptor pins the inode across renames; the name is NUL terminated.
+    let len = unsafe {
+        libc::fgetxattr(
+            file.as_raw_fd(),
+            XATTR.as_ptr().cast(),
+            value.as_mut_ptr().cast(),
+            value.len(),
+        )
+    };
+    if len < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENODATA) {
+            return Ok(false);
+        }
+        return Err(err).context("reading favorite extended attribute");
+    }
+    if len != 1 || !matches!(value[0], b'0' | b'1') {
+        bail!("invalid favorite extended attribute");
+    }
+    Ok(value[0] == b'1')
+}
+
+fn write_xattr(file: &fs::File, favorite: bool) -> Result<()> {
+    let value = [if favorite { b'1' } else { b'0' }];
+    let result = unsafe {
+        libc::fsetxattr(
+            file.as_raw_fd(),
+            XATTR.as_ptr().cast(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    };
+    if result < 0 {
+        return Err(std::io::Error::last_os_error()).context("writing favorite extended attribute");
+    }
+    Ok(())
+}
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 const MARK: &[u8] = b"vice_favorite\0";
@@ -117,12 +190,26 @@ pub fn image_marker(input: &[u8], desired: Option<bool>) -> Result<(bool, Vec<u8
 }
 
 pub fn read_image(path: &Path) -> Result<bool> {
-    Ok(image_marker(&fs::read(path)?, None)?.0)
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut input = Vec::new();
+    file.read_to_end(&mut input)?;
+    if uses_xattr(&input) {
+        return read_xattr(&file);
+    }
+    Ok(image_marker(&input, None)?.0)
 }
 
 pub fn write_image(path: &Path, favorite: bool) -> Result<()> {
-    let before = fs::metadata(path)?;
-    let (_, bytes) = image_marker(&fs::read(path)?, Some(favorite))?;
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let before = file.metadata()?;
+    let mut input = Vec::new();
+    file.read_to_end(&mut input)?;
+    if uses_xattr(&input) {
+        return write_xattr(&file, favorite);
+    }
+    let (_, bytes) = image_marker(&input, Some(favorite))?;
     let tmp = path.with_file_name(format!(".vice-meta-{}", uuid::Uuid::new_v4()));
     let result = (|| -> Result<()> {
         fs::write(&tmp, bytes)?;
@@ -172,6 +259,94 @@ mod tests {
             assert_eq!(unmarked, original);
             assert!(!image_marker(&unmarked, None).unwrap().0);
         }
+    }
+    #[test]
+    fn common_formats_favorites_preserve_decoding_and_follow_rename() {
+        for (ext, codec) in [
+            ("webp", "libwebp"),
+            ("gif", "gif"),
+            ("bmp", "bmp"),
+            ("avif", "libaom-av1"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(format!("image.{ext}"));
+            let output = std::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=red:size=16x16:rate=1",
+                    "-frames:v",
+                    "1",
+                    "-c:v",
+                    codec,
+                    "-y",
+                    path.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{ext}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let original = fs::read(&path).unwrap();
+            write_image(&path, true).unwrap();
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                original,
+                "{ext}: xattrs must not change image bytes"
+            );
+            assert!(read_image(&path).unwrap());
+            let restarted = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "favorites::tests::read_favorite_in_new_process"])
+                .env("VICE_FAVORITE_TEST_PATH", &path)
+                .status()
+                .unwrap();
+            assert!(
+                restarted.success(),
+                "{ext}: favorite was not readable in a new process"
+            );
+            let renamed = dir.path().join(format!("renamed.{ext}"));
+            fs::rename(&path, &renamed).unwrap();
+            assert!(read_image(&renamed).unwrap());
+            let decoded = std::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-i",
+                    renamed.to_str().unwrap(),
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                decoded.status.success(),
+                "{ext}: {}",
+                String::from_utf8_lossy(&decoded.stderr)
+            );
+            write_image(&renamed, false).unwrap();
+            assert!(!read_image(&renamed).unwrap());
+            assert_eq!(fs::read(&renamed).unwrap(), original);
+            fs::remove_file(&renamed).unwrap();
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+    }
+    #[test]
+    fn read_favorite_in_new_process() {
+        if let Some(path) = std::env::var_os("VICE_FAVORITE_TEST_PATH") {
+            assert!(read_image(Path::new(&path)).unwrap());
+        }
+    }
+    #[test]
+    fn avif_compatible_brand_is_recognized() {
+        let input = b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1avif";
+        assert!(uses_xattr(input));
+        assert!(!uses_xattr(b"\x00\x00\x00\x10ftypmif1\x00\x00\x00\x00avif"));
     }
     #[test]
     fn rejects_truncated_images_without_writing() {
