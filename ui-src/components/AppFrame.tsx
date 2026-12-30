@@ -199,8 +199,26 @@ function MeltArc() {
  * point, so the two outcomes are named rather than left to a close button.
  */
 function QuitRow({hidden}: {hidden: boolean}) {
+  const {state, dispatch, notify} = useStore();
+  const [starting, setStarting] = useState(false);
+  const start = async () => {
+    setStarting(true);
+    try {
+      const status = await api.startRecording();
+      dispatch({type: 'ws', msg: {type: 'status', ...status}});
+    } catch (error) {
+      notify({kind: 'error', title: t('frame.startFailed'), detail: (error as Error).message, tone: 'error', holdMs: 7000});
+    } finally {
+      setStarting(false);
+    }
+  };
   return (
     <div className="quit-row" data-hidden={hidden || undefined} aria-hidden={hidden}>
+      {state.status.running && !state.status.recording && (
+        <button type="button" className="quit-btn" disabled={starting} onClick={() => void start()}>
+          <span>{t('frame.startRecording')}</span>
+        </button>
+      )}
       <button type="button" className="quit-btn" onClick={keepRunning}>
         <IconMinimize size={14} />
         <span>{t('frame.minimize')}</span>

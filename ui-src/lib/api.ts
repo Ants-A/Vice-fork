@@ -40,6 +40,7 @@ export const newTrimJobId = () => `${Date.now().toString(36)}-${Math.random().to
 export const api = {
   matugenColor: () => request<{color: string}>('/api/matugen-color'),
   status: () => request<Status>('/api/status'),
+  startRecording: () => post<Status>('/api/recording/start'),
 
   getConfig: () => request<Config>('/api/config'),
   /**

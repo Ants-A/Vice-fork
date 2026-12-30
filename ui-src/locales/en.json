@@ -191,6 +191,8 @@
     "colour": "Playlist colour"
   },
   "frame": {
+    "startRecording": "Start recording",
+    "startFailed": "Could not start recording",
     "quitConfirm": "Stop Vice and quit? The recording daemon will shut down.",
     "minimize": "Minimize",
     "quit": "Quit"

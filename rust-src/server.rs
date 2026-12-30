@@ -2293,6 +2293,22 @@ async fn api(State(s): State<Shared>, Path(path): Path<String>, req: Request<Bod
             ok(json!({"ok":true}))
         }
         ("GET", ["status"]) => ok(s.status().await),
+        ("POST", ["recording", "start"]) => {
+            let mut rec = s.recorder.lock().await;
+            s.paused.store(false, std::sync::atomic::Ordering::Relaxed);
+            let result = if rec.is_healthy() {
+                Ok(())
+            } else {
+                rec.start().await
+            };
+            let error = result.err().map(|e| e.to_string());
+            *s.recorder_error.write().await = error.clone();
+            drop(rec);
+            if let Some(error) = error {
+                return Err(bad(&error));
+            }
+            ok(s.status().await)
+        }
         ("GET", ["config"]) => {
             ok(serde_json::to_value(s.cfg.read().await.clone()).map_err(anyhow::Error::from)?)
         }
@@ -4230,6 +4246,37 @@ async fn start_export(s: Shared, body: Value) -> ApiResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn start_recording_unpauses_even_when_backend_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.recording.start_on_launch = false;
+        cfg.recording.backend = "invalid-test-backend".into();
+        cfg.output.directory = dir.path().to_string_lossy().into_owned();
+        cfg.output.image_directory = cfg.output.directory.clone();
+        let state = AppState::new(cfg);
+        assert!(state.paused.load(std::sync::atomic::Ordering::Relaxed));
+        let app = local_router(state.clone());
+        for _ in 0..2 {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/recording/start")
+                        .header("host", "127.0.0.1:8765")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(!state.paused.load(std::sync::atomic::Ordering::Relaxed));
+            assert!(!state.recorder.lock().await.is_healthy());
+            assert!(state.recorder_error.read().await.is_some());
+        }
+    }
+
     #[tokio::test]
     async fn waveform_tracks_timing_and_preserves_opposite_phase_channels() {
         if std::process::Command::new("ffmpeg")
